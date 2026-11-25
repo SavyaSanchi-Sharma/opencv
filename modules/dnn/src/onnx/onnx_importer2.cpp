@@ -1641,7 +1641,7 @@ void ONNXImporter2::parseImageScaler(LayerParams& layerParams, const opencv_onnx
 void ONNXImporter2::parseClip(LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto)
 {
     layerParams.type = "Clip";
-    float min_value = -FLT_MAX, max_value = FLT_MAX;
+    double min_value = -FLT_MAX, max_value = FLT_MAX;
     int input_size = node_proto.input_size();
     CV_Check(input_size, 1 <= input_size && input_size <= 3, "");
 
@@ -1650,9 +1650,9 @@ void ONNXImporter2::parseClip(LayerParams& layerParams, const opencv_onnx::NodeP
         if (net.isConstArg(node_inputs[1]))
         {
             Mat m = net.argTensor(node_inputs[1]);
-            m.convertTo(m, CV_32F);
+            m.convertTo(m, CV_64F);
             CV_Assert(m.total() == 1);
-            min_value = m.at<float>(0);
+            min_value = m.at<double>(0);
             layerParams.set("min", min_value);
         }
     }
@@ -1662,9 +1662,9 @@ void ONNXImporter2::parseClip(LayerParams& layerParams, const opencv_onnx::NodeP
         if (net.isConstArg(node_inputs[2]))
         {
             Mat m = net.argTensor(node_inputs[2]);
-            m.convertTo(m, CV_32F);
+            m.convertTo(m, CV_64F);
             CV_Assert(m.total() == 1);
-            max_value = m.at<float>(0);
+            max_value = m.at<double>(0);
             layerParams.set("max", max_value);
         }
     }
@@ -2339,6 +2339,14 @@ void ONNXImporter2::parseTrilu(LayerParams& layerParams, const opencv_onnx::Node
 {
     int ninputs = node_proto.input_size();
     layerParams.type = "Trilu";
+    if (ninputs == 2 && !node_proto.input(1).empty() && net.isConstArg(node_inputs[1]))
+    {
+        Mat kTensor;
+        net.argTensor(node_inputs[1]).convertTo(kTensor, CV_32S);
+        CV_Assert(kTensor.total() == 1);
+        layerParams.set("k", kTensor.at<int>(0));
+        ninputs = 1;
+    }
     addLayer(layerParams, node_proto, ninputs);
 
 }
@@ -3776,7 +3784,7 @@ void ONNXImporter2::buildDispatchMap_ONNX_AI()
     dispatch["Tile"] = &ONNXImporter2::parseTile;
     dispatch["LayerNormalization"] = &ONNXImporter2::parseLayerNorm;
     dispatch["GroupNormalization"] = &ONNXImporter2::parseInstanceNormalization;
-    dispatch["RMSNormalization"] = &ONNXImporter2::parseRMSNormalization;
+    dispatch["RMSNormalization"] = dispatch["SimplifiedLayerNormalization"] = &ONNXImporter2::parseRMSNormalization;
     dispatch["RotaryEmbedding"] = &ONNXImporter2::parseRotaryEmbedding;
     dispatch["NegativeLogLikelihoodLoss"] = &ONNXImporter2::parseNegativeLogLikelihoodLoss;
     dispatch["SoftmaxCrossEntropyLoss"]   = &ONNXImporter2::parseSoftmaxCrossEntropyLoss;

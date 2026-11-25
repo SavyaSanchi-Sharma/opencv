@@ -101,9 +101,9 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                 // row-major cols(m x hw) = W_g^T(m x cin_g) * X_g(cin_g x hw); in column-major terms cols^T = X_g^T * W_g
                 csl::cublas::gemmStridedBatched<T>(cublasHandle,
                     false, true, hw, m, cin_g,
-                    T(1), x.get() + (std::ptrdiff_t)(g * cin_g * hw), hw, (std::size_t)cin * hw,
+                    T(1.0f), x.get() + (std::ptrdiff_t)(g * cin_g * hw), hw, (std::size_t)cin * hw,
                     w.get() + (std::ptrdiff_t)(g * cin_g * m), m, 0,
-                    T(0), cols.data(), hw, m * hw,
+                    T(0.0f), cols.data(), hw, m * hw,
                     batch);
 
                 kernels::Col2ImParams p;

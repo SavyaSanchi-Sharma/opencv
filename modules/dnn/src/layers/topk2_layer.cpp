@@ -3,7 +3,6 @@
 // of this distribution and at http://opencv.org/license.html.
 
 #include "../precomp.hpp"
-#include "../net_impl.hpp"
 #include "../op_cuda.hpp"
 #ifdef HAVE_CUDA
 #include "../cuda4dnn/primitives/topk.hpp"
@@ -68,15 +67,9 @@ public:
     bool supportBackend(int backendId) CV_OVERRIDE
     {
 #ifdef HAVE_CUDA
-        if (backendId == DNN_BACKEND_CUDA) {
-            Net::Impl* netimpl_ = getNetImpl(this);
-            // a runtime K needs the engine to size the outputs from its value first
-            if (!netimpl_ || dynamicK || this->inputs.empty())
-                return false;
-            // an intermediate arg has no type until the first forward; refuse only a known unsupported one
-            const int t = netimpl_->argData(this->inputs[0]).type;
-            return t < 0 || isCudaNodeType(t, false);
-        }
+        // a runtime K needs the engine to size the outputs from its value first
+        if (backendId == DNN_BACKEND_CUDA)
+            return !dynamicK && !this->inputs.empty();
 #endif
         return backendId == DNN_BACKEND_OPENCV;
     }

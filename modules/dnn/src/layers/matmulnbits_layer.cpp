@@ -5,7 +5,6 @@
 // Third party copyrights are property of their respective owners.
 
 #include "../precomp.hpp"
-#include "../net_impl.hpp"
 #include "../op_cuda.hpp"
 #ifdef HAVE_CUDA
 #include "../cuda4dnn/primitives/inner_product.hpp"
@@ -40,13 +39,8 @@ class MatMulNBitsLayerImpl CV_FINAL : public MatMulNBitsLayer {
 
     virtual bool supportBackend(int backendId) CV_OVERRIDE {
 #ifdef HAVE_CUDA
-        if (backendId == DNN_BACKEND_CUDA) {
-            Net::Impl* netimpl_ = getNetImpl(this);
-            if (!netimpl_ || inputs.size() != 1 || blobs.size() != 2)
-                return false;
-            const int t = netimpl_->argData(inputs[0]).type;
-            return t < 0 || t == CV_32F;
-        }
+        if (backendId == DNN_BACKEND_CUDA)
+            return inputs.size() == 1 && blobs.size() == 2;
 #endif
         return backendId == DNN_BACKEND_OPENCV;
     }
