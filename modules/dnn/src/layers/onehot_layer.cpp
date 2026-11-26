@@ -7,6 +7,10 @@
 #include "../precomp.hpp"
 #include "../net_impl.hpp"
 #include "layers_common.hpp"
+#include "../op_cuda.hpp"
+#ifdef HAVE_CUDA
+#include "../cuda4dnn/primitives/one_hot.hpp"
+#endif
 #include <opencv2/dnn/shape_utils.hpp>
 #include <opencv2/core/utils/logger.hpp>
 #include <atomic>
@@ -29,14 +33,45 @@ public:
     {
         setParamsFrom(params);
         axis = params.get<int>("axis", -1);
+        constDepth = params.get<int>("depth", 0);
     }
 
     bool supportBackend(int backendId) CV_OVERRIDE
     {
+#ifdef HAVE_CUDA
+        // the importer folds a constant depth and values into attributes; runtime ones stay on CPU
+        if (backendId == DNN_BACKEND_CUDA)
+            return this->inputs.size() == 3 && constDepth > 0 && blobs.size() == 1 &&
+                   isCudaNodeType(blobs[0].type());  // the output takes the values' type
+#endif
         return backendId == DNN_BACKEND_OPENCV;
     }
 
+#ifdef HAVE_CUDA
+    Ptr<BackendNode> initCUDA(void* context_,
+                              InputArrayOfArrays inputs_arr,
+                              InputArrayOfArrays outputs_arr) CV_OVERRIDE
+    {
+        auto context = reinterpret_cast<cuda4dnn::csl::CSLContext*>(context_);
+        const int idxDepth = inputs_arr.depth(0);
+        CV_Check(idxDepth, idxDepth == CV_32S || idxDepth == CV_64S, "OneHot: CUDA reads int32 or int64 indices only");
+        const Mat& values = blobs[0];
+        if (outputs_arr.depth(0) == CV_Bool) {
+            if (idxDepth == CV_32S)
+                return Ptr<BackendNode>(new cuda4dnn::OneHotOp<bool, int32_t>(std::move(context->stream), axis, values));
+            return Ptr<BackendNode>(new cuda4dnn::OneHotOp<bool, int64_t>(std::move(context->stream), axis, values));
+        }
+        if (idxDepth == CV_32S)
+            return make_cuda_node_with_indices<cuda4dnn::OneHotOp, int32_t>(preferableTarget, outputs_arr.type(0),
+                                                                             std::move(context->stream), axis, values);
+        return make_cuda_node_with_indices<cuda4dnn::OneHotOp, int64_t>(preferableTarget, outputs_arr.type(0),
+                                                                         std::move(context->stream), axis, values);
+    }
+#endif
+
 private:
+    int constDepth;  // depth folded by the importer; 0 when it is a runtime input
+
     bool getConstPositiveDepth(int& depthOut) const
     {
         Net::Impl* netimpl_ = getNetImpl(this);

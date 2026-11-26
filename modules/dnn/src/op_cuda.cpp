@@ -150,6 +150,7 @@ void registerCudaCommonExecs()
     CV_DNN_REGISTER_EXEC_CLASS(DequantizeLinear,    DNN_BACKEND_CUDA, CUDALegacyExec);
     CV_DNN_REGISTER_EXEC_CLASS(DynamicQuantizeLinear, DNN_BACKEND_CUDA, CUDALegacyExec);
     CV_DNN_REGISTER_EXEC_CLASS(TopK2,               DNN_BACKEND_CUDA, CUDALegacyExec);
+    CV_DNN_REGISTER_EXEC_CLASS(OneHot,              DNN_BACKEND_CUDA, CUDALegacyExec);
     CV_DNN_REGISTER_EXEC_CLASS(PReLU,               DNN_BACKEND_CUDA, CUDALegacyExec);
     CV_DNN_REGISTER_EXEC_CLASS(Reciprocal,          DNN_BACKEND_CUDA, CUDALegacyExec);
     CV_DNN_REGISTER_EXEC_CLASS(InstanceNormalization, DNN_BACKEND_CUDA, CUDALegacyExec);
