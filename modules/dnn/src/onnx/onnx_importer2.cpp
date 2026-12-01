@@ -1924,28 +1924,32 @@ void ONNXImporter2::parsePad(LayerParams& layerParams, const opencv_onnx::NodePr
     // constant pads and value become attributes, so the CUDA gate needs no graph reads
     const bool hasAxes = ninputs >= 4 && !node_proto.input(3).empty();
     const bool hasValue = ninputs >= 3 && !node_proto.input(2).empty();
-    if (ninputs >= 2 && !node_proto.input(1).empty() && !hasAxes && net.isConstArg(node_inputs[1]) &&
-        (!hasValue || net.isConstArg(node_inputs[2])))
+    if (ninputs >= 2 && !node_proto.input(1).empty() && !hasAxes && (!hasValue || net.isConstArg(node_inputs[2])))
     {
-        std::vector<int> pads;
-        tensorToIntVec(net.argTensor(node_inputs[1]), pads);
         const double value = hasValue ? tensorToScalar<double>(net.argTensor(node_inputs[2])) : 0.;
-        const int dims = (int)pads.size() / 2;
         // the layer keeps the value as a float; a value it cannot hold stays a tensor input
-        if (dims > 0 && (double)(float)value == value)
+        if ((double)(float)value == value)
         {
-            CV_CheckEQ((int)pads.size(), dims*2, "Pad: pads must hold a begin and an end per axis");
-            // begin0, end0, begin1, end1, ... like the 'pads' attribute
-            std::vector<int> paddings;
-            paddings.reserve(pads.size());
-            for (int i = 0; i < dims; i++)
-            {
-                paddings.push_back(pads[i]);
-                paddings.push_back(pads[dims + i]);
-            }
-            layerParams.set("paddings", DictValue::arrayInt(paddings.data(), (int)paddings.size()));
             layerParams.set("value", (float)value);
-            ninputs = 1;
+            ninputs = 2;
+            std::vector<int> pads;
+            if (net.isConstArg(node_inputs[1]))
+                tensorToIntVec(net.argTensor(node_inputs[1]), pads);
+            const int dims = (int)pads.size() / 2;
+            if (dims > 0)
+            {
+                CV_CheckEQ((int)pads.size(), dims*2, "Pad: pads must hold a begin and an end per axis");
+                // begin0, end0, begin1, end1, ... like the 'pads' attribute
+                std::vector<int> paddings;
+                paddings.reserve(pads.size());
+                for (int i = 0; i < dims; i++)
+                {
+                    paddings.push_back(pads[i]);
+                    paddings.push_back(pads[dims + i]);
+                }
+                layerParams.set("paddings", DictValue::arrayInt(paddings.data(), (int)paddings.size()));
+                ninputs = 1;
+            }
         }
     }
     addLayer(layerParams, node_proto, ninputs);

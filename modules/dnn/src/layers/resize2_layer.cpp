@@ -1079,15 +1079,14 @@ public:
         } else {
             Net::Impl* netimpl_ = getNetImpl(this);
             std::vector<int> sizes;
-            std::vector<float> scales;
             if (ninputs >= 4) {
                 Mat sizesTensor = netimpl_->argTensor(this->inputs[3]);
                 tensorToIntVec(sizesTensor, sizes);
             }
 
             Mat scalesTensor = netimpl_->argTensor(this->inputs[(ninputs == 2) ? 1 : 2]);
-            tensorToFloatVec(scalesTensor, scales);
-            outputs[0] = getOutShape(inputs[0], sizes, scales);
+            tensorToFloatVec(scalesTensor, runtimeScales);
+            outputs[0] = getOutShape(inputs[0], sizes, runtimeScales);
         }
         // We can work in-place (do nothing) if input shape == output shape.
         return (outputs[0][2] == inputs[0][2]) && (outputs[0][3] == inputs[0][3]);
@@ -1116,9 +1115,8 @@ public:
             // classic-engine nets carry no graph args
             if (inputs.empty())
                 return interpolation == "nearest" || interpolation == "bilinear" || interpolation == "opencv_linear";
-            // ResizeTablesOp runs every mode through the CPU's own per-axis tap builders; scales,
-            // sizes and roi given as tensors are runtime values, constant ones are attributes
-            return outputs.size() == 1 && inputs.size() == 1;
+            // ResizeTablesOp runs every mode through the CPU's own per-axis tap builders; a runtime roi stays on CPU
+            return outputs.size() == 1 && !dynamicROI;
         }
 #endif
 
@@ -1641,7 +1639,7 @@ public:
         auto context = reinterpret_cast<csl::CSLContext*>(context_);
 
         if (!inputs.empty()) {
-            // the importer folded scales, sizes and roi into attributes, so X is the only input
+            // the node reads X only: sizes come from the output shape, scales from runtimeScales or attributes
             const int depth = inputs_arr.depth(0);
             // the CUDA kernel truncates where the CPU rounds with saturate_cast, so integers stay nearest-only
             CV_Check(depth, depth == CV_32F || depth == CV_16F || interpolation == "nearest",
@@ -1653,14 +1651,20 @@ public:
                 outShape = MatShape({outShape[0], outShape[1], 1, outShape[2]});
             }
             updateOutSizeAndScale(inpShape, outShape);
+            // the same scale source as forward(): the scales input, else the importer-folded attribute
             float onnxScaleH = 0.f, onnxScaleW = 0.f;
-            if (zoomFactorHeight > 0 && zoomFactorWidth > 0) {
+            if (!runtimeScales.empty()) {
+                int hIdx, wIdx;
+                spatialIndices(runtimeScales.size(), hIdx, wIdx);
+                onnxScaleH = runtimeScales[hIdx];
+                onnxScaleW = runtimeScales[wIdx];
+            } else if (zoomFactorHeight > 0 && zoomFactorWidth > 0) {
                 onnxScaleH = zoomFactorHeight;
                 onnxScaleW = zoomFactorWidth;
-                if (!alignCorners && coordTransModeE != CoordTransMode::TF_CROP_AND_RESIZE) {
-                    scaleHeight = 1.f / onnxScaleH;
-                    scaleWidth  = 1.f / onnxScaleW;
-                }
+            }
+            if (onnxScaleH > 0 && onnxScaleW > 0 && !alignCorners && coordTransModeE != CoordTransMode::TF_CROP_AND_RESIZE) {
+                scaleHeight = 1.f / onnxScaleH;
+                scaleWidth  = 1.f / onnxScaleW;
             }
             return make_cuda_node_with_type<cuda4dnn::ResizeTablesOp>(preferableTarget, inputs_arr.depth(0),
                                                                       std::move(context->stream),
@@ -1699,6 +1703,7 @@ protected:
     float scaleWidth, scaleHeight;
     bool alignCorners;
     bool dynamicROI;
+    mutable std::vector<float> runtimeScales;  // scales input as getMemoryShapes() last read it, for initCUDA()
     bool halfPixelCenters;
     String coordTransMode;
     CoordTransMode coordTransModeE;

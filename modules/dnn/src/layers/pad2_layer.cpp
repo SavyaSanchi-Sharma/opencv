@@ -510,6 +510,7 @@ class Pad2LayerImpl CV_FINAL : public Pad2Layer
 public:
     std::vector<int> pads0;
     float value0 = 0.f;
+    mutable std::vector<int> runtimePads;  // pads input as getMemoryShapes() last read it, for initCUDA()
     int mode = BORDER_CONSTANT;
 
     Pad2LayerImpl(const LayerParams& params)
@@ -543,9 +544,9 @@ public:
     virtual bool supportBackend(int backendId) CV_OVERRIDE
     {
 #ifdef HAVE_CUDA
-        // pads given as a tensor input are graph values; only the attribute form runs on CUDA
+        // the importer folds a constant fill value, so a CUDA node reads at most X and the pads
         if (backendId == DNN_BACKEND_CUDA)
-            return this->inputs.size() == 1 && !pads0.empty();
+            return this->inputs.size() == 2 || (this->inputs.size() == 1 && !pads0.empty());
 #endif
         return backendId == DNN_BACKEND_OPENCV;
     }
@@ -555,8 +556,8 @@ public:
     {
         auto context = reinterpret_cast<cuda4dnn::csl::CSLContext*>(context_);
 
-        // the pads and the pad value are attributes: X is the only input
-        const std::vector<int>& pads = pads0;
+        // pads from the attribute, or as getMemoryShapes() read them for this forward
+        const std::vector<int>& pads = this->inputs.size() == 1 ? pads0 : runtimePads;
         const int ndims = inputs_arr.shape(0).dims;
         CV_CheckLE(ndims, (int)CSL_MAX_TENSOR_RANK, "Pad2: rank exceeds the CUDA tensor limit");
         CV_CheckEQ((int)pads.size(), ndims*2, "Pad2: pads must cover every axis");
@@ -768,6 +769,7 @@ public:
             if (ninputs >= 4)
                 axesTensor = netimpl_->argTensor(this->inputs[3]);
             getPads(ndims, padsTensor, axesTensor, semanticPads);
+            runtimePads = semanticPads;
         } else {
             semanticPads = pads0;
         }
