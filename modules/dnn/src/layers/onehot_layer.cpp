@@ -33,15 +33,15 @@ public:
     {
         setParamsFrom(params);
         axis = params.get<int>("axis", -1);
-        constDepth = params.get<int>("depth", 0);
     }
 
     bool supportBackend(int backendId) CV_OVERRIDE
     {
 #ifdef HAVE_CUDA
-        // the importer folds a constant depth and values into attributes; runtime ones stay on CPU
+        // the importer folds constant values into a blob; a runtime depth is read on the host by
+        // getMemoryShapes() and reaches the node as the output shape
         if (backendId == DNN_BACKEND_CUDA)
-            return this->inputs.size() == 3 && constDepth > 0 && blobs.size() == 1 &&
+            return this->inputs.size() == 3 && blobs.size() == 1 &&
                    isCudaNodeType(blobs[0].type());  // the output takes the values' type
 #endif
         return backendId == DNN_BACKEND_OPENCV;
@@ -70,40 +70,44 @@ public:
 #endif
 
 private:
-    int constDepth;  // depth folded by the importer; 0 when it is a runtime input
-
-    bool getConstPositiveDepth(int& depthOut) const
+    // A runtime depth is read from its host copy, which the engine downloads before shape
+    // inference when the op runs on CUDA (see readsInputOnHost()); on CPU it is already there.
+    bool getPositiveDepth(int& depthOut) const
     {
         Net::Impl* netimpl_ = getNetImpl(this);
-        if (!netimpl_ || !netimpl_->isConstArg(this->inputs[1]))
+        if (!netimpl_)
             return false;
 
+        Mat depthTensor;
         try
         {
-            Mat depthTensor = netimpl_->argTensor(this->inputs[1]);
-            if (!depthTensor.empty() && depthTensor.total() == 1)
-            {
-                int64_t depth64 = 0;
-                tensorToScalar(depthTensor, CV_64S, &depth64);
-                if (depth64 > 0)
-                {
-                    depthOut = (int)depth64;
-                    return true;
-                }
-            }
+            depthTensor = netimpl_->argTensor(this->inputs[1]);
         }
         catch (const cv::Exception& e)
         {
-            CV_Error_(Error::StsError, ("OneHot: failed to access constant depth: %s", e.what()));
+            cv::error(Error::StsError, cv::format("OneHot: failed to access depth: %s", e.what()),
+                      CV_Func, __FILE__, __LINE__);
         }
-        return false;
+        if (depthTensor.empty())
+            return false;  // the value is not known yet
+        if (depthTensor.total() != 1)
+            cv::error(Error::StsBadSize, cv::format("OneHot: depth must hold one value, got %zu",
+                      depthTensor.total()), CV_Func, __FILE__, __LINE__);
+        int64_t depth64 = 0;
+        tensorToScalar(depthTensor, CV_64S, &depth64);
+        // a non-positive depth would otherwise give an empty output that the CUDA node silently skips
+        if (depth64 <= 0 || depth64 > INT_MAX)
+            cv::error(Error::StsOutOfRange, cv::format("OneHot: depth must be in [1, INT_MAX], got %lld",
+                      (long long)depth64), CV_Func, __FILE__, __LINE__);
+        depthOut = (int)depth64;
+        return true;
     }
 
-    bool tryInferStaticOutputShape(const MatShape& idxShape, MatShape& outShape) const
+    bool tryInferOutputShape(const MatShape& idxShape, MatShape& outShape) const
     {
         outShape.clear();
         int depth = 0;
-        if (getConstPositiveDepth(depth))
+        if (getPositiveDepth(depth))
         {
             outShape = idxShape;
             int insAxis = normalize_axis(axis, (int)outShape.size() + 1);
@@ -130,7 +134,7 @@ public:
         CV_Assert(!idxShape.empty());
 
         MatShape outShape;
-        if (tryInferStaticOutputShape(idxShape, outShape))
+        if (tryInferOutputShape(idxShape, outShape))
         {
             outputs.assign(1, outShape);
             internals.clear();

@@ -46,9 +46,8 @@ public:
             Net::Impl* netimpl_ = getNetImpl(this);
             if (!netimpl_ || inputs.empty() || outputs.empty())
                 return false;
-            // offsets are fixed in initCUDA(), so the split sizes must be constant
-            if (inputs.size() == 2 && !netimpl_->isConstArg(inputs[1]))
-                return false;
+            // runtime split sizes are read on the host (see readsInputOnHost()), and the node, whose
+            // offsets come from the output shapes, is rebuilt when they change
             // forwardOpCUDA() skips the whole op when any output is empty
             for (const Arg& out : outputs) {
                 const MatShape& s = netimpl_->argData(out).shape;
@@ -182,6 +181,13 @@ public:
     }
 
     bool isDataShuffling() const CV_OVERRIDE { return true; }
+
+    // forward() sizes its outputs from the split input itself
+    bool dynamicOutputShapes() const CV_OVERRIDE
+    {
+        Net::Impl* netimpl_ = getNetImpl(this);
+        return netimpl_ && this->inputs.size() == 2 && !netimpl_->isConstArg(this->inputs[1]);
+    }
 
     bool getMemoryShapes(const std::vector<MatShape> &inputs,
                          const int noutputs,

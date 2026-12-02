@@ -1086,6 +1086,7 @@ public:
 
             Mat scalesTensor = netimpl_->argTensor(this->inputs[(ninputs == 2) ? 1 : 2]);
             tensorToFloatVec(scalesTensor, runtimeScales);
+            runtimeSizesGiven = !sizes.empty();
             outputs[0] = getOutShape(inputs[0], sizes, runtimeScales);
         }
         // We can work in-place (do nothing) if input shape == output shape.
@@ -1147,6 +1148,21 @@ public:
             scaleWidth = float(inpShape[3] - 1) / (outWidth - 1);
         else
             scaleWidth = float(inpShape[3]) / outWidth;
+    }
+
+    // The source step when the output size came from scales. ONNX measures it against the
+    // unrounded resized length in*scale, so it differs from the shape-derived step whenever
+    // in*scale is not integral; align_corners maps (in - 1) onto (in*scale - 1).
+    void setStepFromScales(const MatShape& inpShape, float onnxScaleH, float onnxScaleW)
+    {
+        if (!alignCorners) {
+            scaleHeight = 1.f / onnxScaleH;
+            scaleWidth  = 1.f / onnxScaleW;
+            return;
+        }
+        const float lenH = inpShape[2] * onnxScaleH, lenW = inpShape[3] * onnxScaleW;
+        scaleHeight = lenH > 1.f ? (inpShape[2] - 1) / (lenH - 1.f) : 0.f;
+        scaleWidth  = lenW > 1.f ? (inpShape[3] - 1) / (lenW - 1.f) : 0.f;
     }
 
 #ifdef HAVE_CUDA
@@ -1369,15 +1385,10 @@ public:
         }
 
         // The step is 1/scale, not in/out: they differ whenever in*scale is not integral.
-        // align_corners maps the output corners onto the input corners, so it keeps the
-        // shape-derived (in - 1) / (out - 1) set by updateOutSizeAndScale(); "sizes" and
-        // tf_crop_and_resize do not use the scale either.
-        if (sizes.empty() && !alignCorners && onnxScaleH > 0 && onnxScaleW > 0 &&
+        // "sizes" and tf_crop_and_resize do not use the scale.
+        if (sizes.empty() && onnxScaleH > 0 && onnxScaleW > 0 &&
             coordTransModeE != CoordTransMode::TF_CROP_AND_RESIZE)
-        {
-            scaleHeight = 1.f / onnxScaleH;
-            scaleWidth  = 1.f / onnxScaleW;
-        }
+            setStepFromScales(inpShape, onnxScaleH, onnxScaleW);
 
         auto kind = outputs_arr.kind();
         Mat out_;
@@ -1662,10 +1673,10 @@ public:
                 onnxScaleH = zoomFactorHeight;
                 onnxScaleW = zoomFactorWidth;
             }
-            if (onnxScaleH > 0 && onnxScaleW > 0 && !alignCorners && coordTransModeE != CoordTransMode::TF_CROP_AND_RESIZE) {
-                scaleHeight = 1.f / onnxScaleH;
-                scaleWidth  = 1.f / onnxScaleW;
-            }
+            // as in forward(): given sizes, the step stays the shape-derived in/out
+            if (!runtimeSizesGiven && onnxScaleH > 0 && onnxScaleW > 0 &&
+                coordTransModeE != CoordTransMode::TF_CROP_AND_RESIZE)
+                setStepFromScales(inpShape, onnxScaleH, onnxScaleW);
             return make_cuda_node_with_type<cuda4dnn::ResizeTablesOp>(preferableTarget, inputs_arr.depth(0),
                                                                       std::move(context->stream),
                                                                       buildCudaTables(inpShape, outShape, onnxScaleH, onnxScaleW));
@@ -1704,6 +1715,7 @@ protected:
     bool alignCorners;
     bool dynamicROI;
     mutable std::vector<float> runtimeScales;  // scales input as getMemoryShapes() last read it, for initCUDA()
+    mutable bool runtimeSizesGiven = false;    // getMemoryShapes() read a non-empty sizes input
     bool halfPixelCenters;
     String coordTransMode;
     CoordTransMode coordTransModeE;

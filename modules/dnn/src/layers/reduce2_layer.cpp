@@ -96,7 +96,9 @@ public:
         CV_Assert(!inps.empty());
         outs.resize(1);
         const MatShape& inp0 = inps[0];
-        if (inp0.empty()) {
+        // only an unknown shape has no answer; a zero-sized input still has one (ONNX "empty set"
+        // reductions give the identity over each reduced position), and MatShape::empty() is true for both
+        if (inp0.dims < 0) {
             outs[0] = MatShape();
             return false;
         }
@@ -105,11 +107,11 @@ public:
         if (!this->axes.empty()) {
             axes = this->axes;
         } else if (inps.size() >= 2) {
+            // runtime axes come from their host copy, which the engine downloads before shape
+            // inference when the op runs on CUDA (see readsInputOnHost())
             Net::Impl* netimpl_ = getNetImpl(this);
-            if (netimpl_ && netimpl_->isConstArg(inputs[1])) {
-                Mat axesTensor = netimpl_->argTensor(inputs[1]);
-                tensorToIntVec(axesTensor, axes);
-            }
+            if (netimpl_)
+                tensorToIntVec(netimpl_->argTensor(inputs[1]), axes);
         }
 
         if (axes.empty()) {
@@ -168,11 +170,12 @@ public:
         auto context = reinterpret_cast<cuda4dnn::csl::CSLContext*>(context_);
         const int rank = inputs_arr.shape(0).dims;
 
-        // a non-const axes input makes dynamicOutputShapes() true, which keeps the graph off CUDA
+        // constant or runtime axes; a runtime one is on the host here (see readsInputOnHost())
         std::vector<int> resolved_axes = axes;
         if (resolved_axes.empty() && inputs.size() >= 2) {
             Net::Impl* netimpl_ = getNetImpl(this);
-            CV_Assert(netimpl_ && netimpl_->isConstArg(inputs[1]));
+            if (!netimpl_)
+                cv::error(Error::StsInternal, "Reduce2: axes input without a net", CV_Func, __FILE__, __LINE__);
             tensorToIntVec(netimpl_->argTensor(inputs[1]), resolved_axes);
         }
         std::vector<std::int64_t> norm_axes;

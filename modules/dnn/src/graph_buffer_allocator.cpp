@@ -79,6 +79,7 @@ struct BufferAllocator
     vector<int> usecounts;
     vector<int> freebufs;
     vector<int> buf_usecounts;
+    vector<size_t> buf_bytes;  // the largest known size each buffer has been given so far
     vector<int> bufidxs;
     int nbufs = 0;
 
@@ -103,17 +104,44 @@ struct BufferAllocator
      Use counter for the 'from_arg' buffer is incremented, correpondingly.
      */
 
-    int getFreeBuffer()
+    // The size of an argument once a forward (or static shape inference) has seen it, 0 before that.
+    size_t argBytes(Arg arg) const
+    {
+        const ArgData& adata = netimpl->args.at(arg.idx);
+        if (adata.type < 0 || adata.shape.dims < 0)
+            return 0;
+        return adata.shape.total() * CV_ELEM_SIZE(adata.type);
+    }
+
+    // Buffers only grow, so handing a large tensor to a small buffer leaves both large for good.
+    // With the size known, take the smallest free buffer that already holds it, else grow the
+    // largest free one; without it, take the most recently released buffer.
+    int getFreeBuffer(size_t need = 0)
     {
         if (freebufs.empty()) {
             freebufs.push_back(nbufs);
             buf_usecounts.push_back(0);
-            //printf("added buf %d\n", nbufs);
+            buf_bytes.push_back(0);
             nbufs++;
         }
-        int outidx = freebufs.back();
-        freebufs.pop_back();
+        size_t pos = freebufs.size() - 1;
+        if (need > 0) {
+            bool fits = false;
+            for (size_t i = 0; i < freebufs.size(); i++) {
+                const size_t cap = buf_bytes[freebufs[i]];
+                if (cap >= need) {
+                    if (!fits || cap < buf_bytes[freebufs[pos]])
+                        pos = i;
+                    fits = true;
+                } else if (!fits && cap > buf_bytes[freebufs[pos]]) {
+                    pos = i;
+                }
+            }
+        }
+        int outidx = freebufs[pos];
+        freebufs.erase(freebufs.begin() + pos);
         buf_usecounts[outidx] = 1;
+        buf_bytes[outidx] = std::max(buf_bytes[outidx], need);
         return outidx;
     }
 
@@ -133,6 +161,7 @@ struct BufferAllocator
         CV_Assert(fromBuf >= 0);
         bufidxs[toArg.idx] = fromBuf;
         buf_usecounts[fromBuf]++;
+        buf_bytes[fromBuf] = std::max(buf_bytes[fromBuf], argBytes(toArg));
         if (toBuf >= 0)
             releaseBuffer(toBuf);
     }
@@ -288,7 +317,7 @@ struct BufferAllocator
                     for (auto out: outputs) {
                         if (netimpl->argKind(out) == DNN_ARG_TEMP &&
                             bufidxs.at(out.idx) < 0) {
-                            bufidxs.at(out.idx) = getFreeBuffer();
+                            bufidxs.at(out.idx) = getFreeBuffer(argBytes(out));
                         }
                     }
                 }
@@ -426,6 +455,10 @@ void Net::Impl::assignBuffers()
 {
     BufferAllocator buf_allocator(this);
     buf_allocator.assign();
+    sizedArgsAtPlan = 0;
+    for (const ArgData& adata : args)
+        if (adata.kind == DNN_ARG_TEMP && adata.type >= 0 && adata.shape.dims >= 0)
+            sizedArgsAtPlan++;
 }
 
 CV__DNN_INLINE_NS_END

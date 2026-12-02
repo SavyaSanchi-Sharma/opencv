@@ -3,6 +3,8 @@
 // of this distribution and at http://opencv.org/license.html.
 
 #include "../precomp.hpp"
+#include "../net_impl.hpp"
+#include "layers_common.hpp"
 #include "../op_cuda.hpp"
 #ifdef HAVE_CUDA
 #include "../cuda4dnn/primitives/topk.hpp"
@@ -67,9 +69,9 @@ public:
     bool supportBackend(int backendId) CV_OVERRIDE
     {
 #ifdef HAVE_CUDA
-        // a runtime K needs the engine to size the outputs from its value first
+        // a runtime K is read on the host by getMemoryShapes() and reaches the node as the output shape
         if (backendId == DNN_BACKEND_CUDA)
-            return !dynamicK && !this->inputs.empty();
+            return !this->inputs.empty() && (!dynamicK || this->inputs.size() >= 2);
 #endif
         return backendId == DNN_BACKEND_OPENCV;
     }
@@ -99,15 +101,16 @@ public:
                          std::vector<MatShape>& internals) const CV_OVERRIDE
     {
         CV_Assert(!inputs.empty());
-        CV_Assert(K >= 0);
+        const int k = dynamicK ? runtimeK() : K;
+        CV_Assert(k >= 0);
         const MatShape& inShape = inputs[0];
         int inputDims = static_cast<int>(inShape.size());
         int a = normalize_axis(axis, inputDims);
         CV_Assert(a >= 0 && a < inputDims);
-        CV_CheckLT(K, inShape[a] + 1, "TopK2: K is out of range");
+        CV_CheckLT(k, inShape[a] + 1, "TopK2: K is out of range");
 
         MatShape outShape = inShape;
-        outShape[a] = K;
+        outShape[a] = k;
         outputs.assign(2, outShape);
         internals.clear();
         return false;
@@ -125,6 +128,25 @@ public:
     }
 
 private:
+    // K from the second input's host copy, which the engine downloads before shape inference
+    // when the op runs on CUDA (see readsInputOnHost()); on CPU it is already there.
+    int runtimeK() const
+    {
+        Net::Impl* netimpl_ = getNetImpl(this);
+        if (!netimpl_ || this->inputs.size() < 2)
+            cv::error(Error::StsBadArg, "TopK2: K is neither an attribute nor an input", CV_Func, __FILE__, __LINE__);
+        const Mat& kTensor = netimpl_->argTensor(this->inputs[1]);
+        if (kTensor.total() != 1)
+            cv::error(Error::StsBadSize, cv::format("TopK2: K must hold one value, got %zu", kTensor.total()),
+                      CV_Func, __FILE__, __LINE__);
+        int64_t k64 = 0;
+        tensorToScalar(kTensor, CV_64S, &k64);
+        if (k64 < 0 || k64 > INT_MAX)
+            cv::error(Error::StsOutOfRange, cv::format("TopK2: K must be in [0, INT_MAX], got %lld", (long long)k64),
+                      CV_Func, __FILE__, __LINE__);
+        return (int)k64;
+    }
+
     template<typename T, typename WT = T>
     void FindTopK(const Mat &input, Mat &output_vals, Mat &output_idxs, int normalized_axis, int kVal)
     {

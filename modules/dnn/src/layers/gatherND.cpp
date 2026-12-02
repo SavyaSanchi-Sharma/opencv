@@ -34,7 +34,9 @@ public:
                               InputArrayOfArrays) CV_OVERRIDE
     {
         auto context = reinterpret_cast<cuda4dnn::csl::CSLContext*>(context_);
-        return make_cuda_node_with_type<cuda4dnn::GatherNDOp>(preferableTarget, inputs_arr.type(0),
+        // a gather only moves bytes, so bool runs on the uint8 kernel
+        const int dataType = inputs_arr.type(0) == CV_Bool ? CV_8U : inputs_arr.type(0);
+        return make_cuda_node_with_type<cuda4dnn::GatherNDOp>(preferableTarget, dataType,
                                                               std::move(context->stream), batch_dims);
     }
 #endif

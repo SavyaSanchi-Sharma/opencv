@@ -2400,17 +2400,10 @@ void ONNXImporter2::parseIsInf(LayerParams& layerParams, const opencv_onnx::Node
 void ONNXImporter2::parseOneHot(LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto)
 {
     layerParams.type = "OneHot";
-    // constant depth and values become attributes, so the CUDA gate needs no graph reads
-    if (node_proto.input_size() == 3 && net.isConstArg(node_inputs[1]) && net.isConstArg(node_inputs[2]))
-    {
-        Mat depthTensor;
-        net.argTensor(node_inputs[1]).convertTo(depthTensor, CV_64S);
-        CV_Assert(depthTensor.total() == 1);
-        const int64_t depth = depthTensor.at<int64_t>(0);
-        CV_CheckGT(depth, 0, "OneHot: depth must be > 0");
-        layerParams.set("depth", (int)depth);
+    // constant values become a blob, so the CUDA gate needs no graph reads; the depth, constant or
+    // not, is read and checked by the layer's getMemoryShapes()
+    if (node_proto.input_size() == 3 && net.isConstArg(node_inputs[2]))
         layerParams.blobs.push_back(net.argTensor(node_inputs[2]));
-    }
     addLayer(layerParams, node_proto);
 }
 

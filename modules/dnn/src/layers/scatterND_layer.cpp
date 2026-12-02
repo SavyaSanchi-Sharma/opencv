@@ -63,11 +63,13 @@ public:
                               InputArrayOfArrays) CV_OVERRIDE
     {
         auto context = reinterpret_cast<cuda4dnn::csl::CSLContext*>(context_);
+        // without a reduction the scatter only moves bytes, so bool runs on the uint8 kernel
+        const int dataType = inputs_arr.type(0) == CV_Bool ? CV_8U : inputs_arr.type(0);
         if (inputs_arr.depth(1) == CV_32S)
-            return make_cuda_node_with_indices<cuda4dnn::ScatterNDOp, int32_t>(preferableTarget, inputs_arr.type(0),
+            return make_cuda_node_with_indices<cuda4dnn::ScatterNDOp, int32_t>(preferableTarget, dataType,
                                                                                 std::move(context->stream));
         CV_CheckDepthEQ(inputs_arr.depth(1), CV_64S, "ScatterND: indices must be int32 or int64");
-        return make_cuda_node_with_indices<cuda4dnn::ScatterNDOp, int64_t>(preferableTarget, inputs_arr.type(0),
+        return make_cuda_node_with_indices<cuda4dnn::ScatterNDOp, int64_t>(preferableTarget, dataType,
                                                                             std::move(context->stream));
     }
 #endif

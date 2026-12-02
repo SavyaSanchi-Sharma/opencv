@@ -606,22 +606,35 @@ static const char* backendName(int backendId)
     return backendId == DNN_BACKEND_CUDA ? "CUDA" : backendId == DNN_BACKEND_OPENCV ? "CPU" : "accelerator";
 }
 
-#ifdef HAVE_CUDA
-// A dynamic op stays on CUDA only if getMemoryShapes() reads its value inputs through
-// argTensor(), i.e. the host copies forwardGraph() downloads before the op runs.
-static bool isHostSizedDynamicOp(const std::string& type)
+// The inputs whose values a dynamic op reads on the host to size its outputs: getMemoryShapes()
+// reads them through argTensor(), so forwardGraph() downloads them before the op runs.
+// A dynamic op that is not listed here stays on CPU.
+bool readsInputOnHost(const LayerInfo& op, size_t j)
 {
-    static const std::set<std::string> ops = {
-        "Reshape2", "Expand2", "Squeeze", "Unsqueeze", "Slice2", "ConstantOfShape", "Tile2",
-        "Resize2", "Range", "Pad2"
-    };
-    return ops.count(type) != 0;
+    const std::string& t = op.type;
+    if (t == "Reshape2" || t == "Expand2" || t == "Squeeze" || t == "Unsqueeze" || t == "OneHot" ||
+        t == "TopK2" || t == "Reduce2" || t == "Split2")
+        return j == 1;
+    if (t == "Slice2" || t == "Tile2")
+        return j >= 1;
+    if (t == "ConstantOfShape")
+        return j == 0;
+    if (t == "Range")
+        return j <= 2;
+    if (t == "Pad2")
+        return j == 1 || j == 3;  // pads, axes; a runtime fill value keeps the op on CPU
+    if (t == "Resize2")
+        return op.inputs.size() == 2 ? j == 1 : (j == 2 || j == 3);  // scales, sizes; never roi
+    return false;
 }
 
-// the inputs a host-sized op reads on the host: all but the first, a lone input, or all of Range's
-static bool sizedFromHostInput(const std::string& type, size_t j, size_t ninp)
+#ifdef HAVE_CUDA
+static bool sizedOnHost(const LayerInfo& op)
 {
-    return j > 0 || ninp == 1 || type == "Range";
+    for (size_t j = 0; j < op.inputs.size(); j++)
+        if (readsInputOnHost(op, j))
+            return true;
+    return false;
 }
 
 static void unmarkHostOp(const std::vector<Ptr<LayerInfo> >& prog, std::vector<uchar>& hostShapeOp,
@@ -685,10 +698,10 @@ static void markHostShapeOps(const Net::Impl& net, const std::vector<Ptr<LayerIn
                 }
                 continue;
             }
-            const bool sizedOnHost = op->dynamicOutputShapes() && isHostSizedDynamicOp(op->type);
+            const bool hostSized = op->dynamicOutputShapes() && sizedOnHost(*op);
             for (size_t j = 0; j < ninp; j++) {
                 Arg inp = op->inputs[j];
-                if (inp.empty() || !hostArg[inp.idx] || (sizedOnHost && sizedFromHostInput(op->type, j, ninp)))
+                if (inp.empty() || !hostArg[inp.idx] || (hostSized && readsInputOnHost(*op, j)))
                     continue;
                 unmarkHostOp(prog, hostShapeOp, hostArg, (size_t)producer[inp.idx]);
                 changed = true;
@@ -704,8 +717,8 @@ static std::string cudaPlacementBlocker(const Net::Impl& net, const Ptr<LayerInf
         return "it failed on CUDA in an earlier forward";
     if (op->subgraphs())
         return "control-flow bodies stay on CPU";
-    if (op->dynamicOutputShapes() && !isHostSizedDynamicOp(op->type))
-        return "it has dynamic output shapes";
+    if (op->dynamicOutputShapes() && !sizedOnHost(*op))
+        return "it has dynamic output shapes and is not in the readsInputOnHost() table";
     if (!LayerFactory::isExecSupported(op->type, DNN_BACKEND_CUDA))
         return "there is no CUDA exec for it";
     if (!LayerFactory::isExecSupported(op->type, DNN_BACKEND_CUDA, net.onnx_opset))
@@ -1005,6 +1018,10 @@ void Net::Impl::planCudaBuffers()
     enum { ON_HOST = 1, ON_DEVICE = 2 };
     std::vector<uchar> touched(args.size(), 0);
     cudaWholeGraph = cudaAnyOp = false;
+    cudaGraphRecordable = true;
+    // values computed on the host from tensor shapes and constants only: the same input shapes give
+    // the same values, so a dynamic op sized from them can sit inside a recorded CUDA Graph
+    std::vector<uchar> shapeDerived(args.size(), 0);
     for (const Ptr<Graph>& graph : allgraphs) {
         const GraphImpl* g = static_cast<const GraphImpl*>(graph.get());
         const std::vector<Ptr<LayerInfo> >& prog = g->prog_;
@@ -1029,20 +1046,29 @@ void Net::Impl::planCudaBuffers()
             anyCPU |= !onDevice && !hostOp;
             // the same reads forwardGraph() does: a host Shape op needs only the header, and a dynamic
             // CUDA op downloads its sizing inputs as well as uploading them
-            const bool sizedOnHost = onDevice && op->dynamicOutputShapes();
+            const bool dynamicOnDevice = onDevice && op->dynamicOutputShapes();
             const size_t ninp = op->inputs.size();
             for (size_t j = 0; j < ninp; j++) {
                 const Arg& inp = op->inputs[j];
                 if (inp.empty() || (hostOp && op->type == "Shape"))
                     continue;
-                if (!onDevice || (sizedOnHost && sizedFromHostInput(op->type, j, ninp)))
+                const bool sizing = dynamicOnDevice && readsInputOnHost(*op, j);
+                if (!onDevice || sizing)
                     touched[inp.idx] |= ON_HOST;
                 if (onDevice)
                     touched[inp.idx] |= ON_DEVICE;
+                // a sizing value read from data could change between forwards with the same shapes
+                if (sizing && graph == mainGraph && args[inp.idx].kind != DNN_ARG_CONST && !shapeDerived[inp.idx])
+                    cudaGraphRecordable = false;
             }
             for (const Arg& out : op->outputs)
                 if (!out.empty())
                     touched[out.idx] |= onDevice ? ON_DEVICE : ON_HOST;
+            // host shape ops only take Shape outputs and constants (see markHostShapeOps())
+            if (hostOp)
+                for (const Arg& out : op->outputs)
+                    if (!out.empty())
+                        shapeDerived[out.idx] = 1;
         }
         if (graph == mainGraph)
             cudaWholeGraph = anyCUDA && !anyCPU;
@@ -1242,6 +1268,27 @@ void Net::Impl::forwardMainGraph(InputArrayOfArrays inputs, OutputArrayOfArrays 
             forwardGraph(mainGraph, inputs, outputs, true);
             break;
         } catch (const cv::Exception& e) {
+#ifdef HAVE_CUDA
+            // Work that a recording cannot hold (a synchronous copy, say) fails the capture rather than
+            // the op, so no op is moved to CPU: recording stops for this net and the forward runs again.
+            // An op that really fails fails again without a capture and is handled below then.
+            if (cudaRecording) {
+                cudaRecording = false;
+                accelRunningOp = nullptr;
+                cudaGraphDisabled = true;
+                cudaGetLastError();  // capture errors are not sticky; clear the one this left
+                cudaGraphReset();
+                CV_LOG_WARNING(NULL, cv::format("DNN/NewEngine: recording the forward as a CUDA Graph failed (%s); "
+                                                "this net runs without CUDA Graphs", e.err.c_str()));
+                continue;
+            }
+            // Dynamic shapes hide sizes from finalize(), so the first forward shares buffers blind and
+            // can run out of memory; it has learned sizes by then, so plan by size and run again.
+            if (cudaInfo && isOutOfMemory(e, cudaGetLastError()) && replanBuffersBySize()) {
+                accelRunningOp = nullptr;
+                continue;
+            }
+#endif
             if (!retryAfterAccelFailure(e))
                 throw;
         }
@@ -1910,7 +1957,14 @@ void Net::Impl::cudaUploadArg(Arg arg, const Mat& hostMat)
         Mat converted;
         if (g.type() != src.type())
             src.convertTo(converted, CV_MAT_DEPTH(g.type()));
-        const Mat& staged = converted.empty() ? src : converted;
+        const Mat& source = converted.empty() ? src : converted;
+        // a recorded copy reads its source address on every replay, and both the converted
+        // temporary and a pooled host buffer are gone or reused by then: keep a private copy
+        if (cudaRecording) {
+            cudaGraphHostValues.emplace_back();
+            source.copyTo(cudaGraphHostValues.back());
+        }
+        const Mat& staged = cudaRecording ? cudaGraphHostValues.back() : source;
         CV_Assert(staged.isContinuous() && g.isContinuous());
         CV_Assert(staged.total() == g.total() && staged.elemSize() == g.elemSize());
         std::size_t nbytes = staged.total() * staged.elemSize();
@@ -1953,6 +2007,26 @@ void Net::Impl::cudaGraphReset()
         cudaGraphExecDestroy(cudaGraphExec);
     cudaGraphExec = nullptr;
     cudaGraphInputShapes.clear();
+    cudaGraphHostValues.clear();
+}
+
+bool Net::Impl::replanBuffersBySize()
+{
+    size_t sized = 0;
+    for (const ArgData& adata : args)
+        if (adata.kind == DNN_ARG_TEMP && adata.type >= 0 && adata.shape.dims >= 0)
+            sized++;
+    // each try gets further and learns more sizes; a graph that does not fit at all stops here
+    const int maxReplans = 8;
+    if (sized <= sizedArgsAtPlan || bufferReplans >= maxReplans)
+        return false;
+    bufferReplans++;
+    CV_LOG_WARNING(NULL, cv::format("DNN/NewEngine: out of device memory with buffers shared by unknown sizes; "
+                                    "planning them again with %zu of %zu sizes known", sized, args.size()));
+    cudaGraphReset();
+    cudaTempBuffers.clear();  // the old sharing is what ran out; the new plan grows its own buffers
+    assignBuffers();
+    return true;
 }
 
 static void forwardOpCUDA(Net::Impl* netimpl, GraphImpl* gimpl, size_t opidx,
@@ -2102,10 +2176,9 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
             cudaGraphInputShapes = inputShapes;
         } else {
             replay = cudaGraphExec != nullptr;
-            // a dynamic op reads values on the host mid-forward, which a recording cannot hold
-            record = !replay && std::none_of(prog.begin(), prog.end(), [](const Ptr<LayerInfo>& op) {
-                return op && op->dynamicOutputShapes();
-            });
+            // a dynamic op sized from data reads values on the host mid-forward, which a recording
+            // cannot hold; one sized from shapes and constants repeats exactly for the same input shapes
+            record = !replay && cudaGraphRecordable && !cudaGraphDisabled;
         }
         if (replay || record) {
             // the graph holds device work only, so the inputs are uploaded before it
@@ -2115,6 +2188,7 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
         if (record) {
             CUDA4DNN_CHECK_CUDA(cudaStreamBeginCapture(cudaInfo->context.stream.get(), cudaStreamCaptureModeThreadLocal));
             captureGuard.stream = cudaInfo->context.stream.get();
+            cudaRecording = true;
         }
     }
 #endif
@@ -2152,7 +2226,7 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
             // A host Shape op reads only the header, which the host shadow already carries.
             const bool headerOnly = opidx < gimpl->hostShapeOp_.size() && gimpl->hostShapeOp_[opidx] &&
                                     op->type == "Shape";
-            if (!headerOnly && (opBackend != DNN_BACKEND_CUDA || (dynamicOnCuda && sizedFromHostInput(op->type, i, ninputs))))
+            if (!headerOnly && (opBackend != DNN_BACKEND_CUDA || (dynamicOnCuda && readsInputOnHost(*op, i))))
                 cudaDownloadArg(inp, argTensor(inp));
 #endif
             const Mat& m = argTensor(inp);
@@ -2487,6 +2561,7 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
 #endif
         cudaGraphDestroy(recorded);
         CUDA4DNN_CHECK_CUDA(status);
+        cudaRecording = false;
     }
     if (replay || record) {
         // recording runs nothing, so the graph is launched for this forward too

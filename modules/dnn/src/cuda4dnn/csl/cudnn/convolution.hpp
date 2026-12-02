@@ -17,6 +17,9 @@
 
 #include <cstddef>
 #include <array>
+#include <map>
+#include <mutex>
+#include <string>
 #include <algorithm>
 #include <vector>
 #include <type_traits>
@@ -271,38 +274,84 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             const TensorDescriptor<T>& outputDesc)
         {
 #if CUDNN_MAJOR >= 8
+            // Measuring every candidate (as ONNX Runtime does by default) beats the heuristic ranking on
+            // many layers. Each configuration is measured once per process; set
+            // OPENCV_DNN_CUDA_CONV_ALGO_SEARCH=heuristic to take the heuristic's choice instead.
+            const std::string key = convolutionKey(convDesc, filterDesc, inputDesc, outputDesc);
+            if (lookupConvAlgo(key, algo, workspace_size))
+                return;
+
             int requestedAlgoCount = 0, returnedAlgoCount = 0;
             CUDA4DNN_CHECK_CUDNN(cudnnGetConvolutionForwardAlgorithmMaxCount(handle.get(), &requestedAlgoCount));
             std::vector<cudnnConvolutionFwdAlgoPerf_t> results(requestedAlgoCount);
-            CUDA4DNN_CHECK_CUDNN(
-                cudnnGetConvolutionForwardAlgorithm_v7(
-                    handle.get(),
-                    inputDesc.get(), filterDesc.get(), convDesc.get(), outputDesc.get(),
-                    requestedAlgoCount,
-                    &returnedAlgoCount,
-                    &results[0]
-                )
-            );
+            if (measureConvAlgos()) {
+                // runs and times each algorithm on scratch buffers it allocates itself; results come fastest first
+                CUDA4DNN_CHECK_CUDNN(
+                    cudnnFindConvolutionForwardAlgorithm(
+                        handle.get(),
+                        inputDesc.get(), filterDesc.get(), convDesc.get(), outputDesc.get(),
+                        requestedAlgoCount,
+                        &returnedAlgoCount,
+                        &results[0]
+                    )
+                );
+            } else {
+                CUDA4DNN_CHECK_CUDNN(
+                    cudnnGetConvolutionForwardAlgorithm_v7(
+                        handle.get(),
+                        inputDesc.get(), filterDesc.get(), convDesc.get(), outputDesc.get(),
+                        requestedAlgoCount,
+                        &returnedAlgoCount,
+                        &results[0]
+                    )
+                );
+            }
 
             size_t free_memory, total_memory;
             CUDA4DNN_CHECK_CUDA(cudaMemGetInfo(&free_memory, &total_memory));
 
-            bool found_conv_algorithm = false;
-            for (int i = 0; i < returnedAlgoCount; i++)
-            {
-                if (results[i].status == CUDNN_STATUS_SUCCESS &&
-                    results[i].algo != CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED &&
-                    results[i].memory < free_memory)
+            // the descriptor's math mode was chosen for the target (no TF32 when it is disallowed, tensor
+            // ops for FP16); an algorithm timed under another mode would not run as it was timed
+            cudnnMathType_t descMath = CUDNN_DEFAULT_MATH;
+            CUDA4DNN_CHECK_CUDNN(cudnnGetConvolutionMathType(convDesc.get(), &descMath));
+
+            // The workspace is shared by the whole net and keeps its largest size, so the fastest
+            // algorithm is taken only within a cap; a slower one that fits leaves memory for activations.
+            const std::size_t workspace_cap = std::min<std::size_t>(free_memory, total_memory / 8);
+            auto pick = [&](bool requireDescMath, std::size_t limit) {
+                for (int i = 0; i < returnedAlgoCount; i++)
                 {
-                    found_conv_algorithm = true;
-                    algo = results[i].algo;
-                    workspace_size = results[i].memory;
-                    break;
+                    if (results[i].status == CUDNN_STATUS_SUCCESS &&
+                        results[i].algo != CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED &&
+                        results[i].memory < limit &&
+                        (!requireDescMath || results[i].mathType == descMath))
+                    {
+                        algo = results[i].algo;
+                        workspace_size = results[i].memory;
+                        return true;
+                    }
                 }
+                return false;
+            };
+            bool found_conv_algorithm = pick(measureConvAlgos(), workspace_cap) ||
+                                        pick(measureConvAlgos(), free_memory);
+            if (!found_conv_algorithm && measureConvAlgos()) {
+                // nothing was timed under the descriptor's math mode: take the heuristic's choice, as before
+                CUDA4DNN_CHECK_CUDNN(
+                    cudnnGetConvolutionForwardAlgorithm_v7(
+                        handle.get(),
+                        inputDesc.get(), filterDesc.get(), convDesc.get(), outputDesc.get(),
+                        requestedAlgoCount,
+                        &returnedAlgoCount,
+                        &results[0]
+                    )
+                );
+                found_conv_algorithm = pick(false, workspace_cap) || pick(false, free_memory);
             }
 
             if (!found_conv_algorithm)
                 CV_Error (cv::Error::GpuApiCallError, "cuDNN did not return a suitable algorithm for convolution.");
+            storeConvAlgo(key, algo, workspace_size);
 #else
             CUDA4DNN_CHECK_CUDNN(
                 cudnnGetConvolutionForwardAlgorithm(
@@ -335,6 +384,91 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
     private:
         cudnnConvolutionFwdAlgo_t algo;
         std::size_t workspace_size;
+
+#if CUDNN_MAJOR >= 8
+        static bool measureConvAlgos()
+        {
+            static const bool measure =
+                cv::utils::getConfigurationParameterString("OPENCV_DNN_CUDA_CONV_ALGO_SEARCH", "measure") != "heuristic";
+            return measure;
+        }
+
+        // Everything the choice depends on: the device, both search modes' answers, and the full
+        // tensor, filter and convolution descriptions including data types and math mode.
+        static std::string convolutionKey(const ConvolutionDescriptor<T>& convDesc, const FilterDescriptor<T>& filterDesc,
+                                          const TensorDescriptor<T>& inputDesc, const TensorDescriptor<T>& outputDesc)
+        {
+            std::string key;
+            auto add = [&key](long long v) { key += std::to_string(v); key += ','; };
+            int device = 0;
+            CUDA4DNN_CHECK_CUDA(cudaGetDevice(&device));
+            add(device);
+            add(measureConvAlgos());
+
+            const int maxDims = CUDNN_DIM_MAX;
+            const int maxConvDims = CUDNN_DIM_MAX - 2;  // cuDNN rejects a larger request for pads/strides/dilations
+            auto addTensor = [&](cudnnTensorDescriptor_t d) {
+                cudnnDataType_t dtype; int nbDims = 0; int dims[maxDims], strides[maxDims];
+                CUDA4DNN_CHECK_CUDNN(cudnnGetTensorNdDescriptor(d, maxDims, &dtype, &nbDims, dims, strides));
+                add(dtype); add(nbDims);
+                for (int i = 0; i < nbDims; i++) { add(dims[i]); add(strides[i]); }
+                key += '|';
+            };
+            addTensor(inputDesc.get());
+            addTensor(outputDesc.get());
+
+            cudnnDataType_t fdtype; cudnnTensorFormat_t fformat; int fnbDims = 0; int fdims[maxDims];
+            CUDA4DNN_CHECK_CUDNN(cudnnGetFilterNdDescriptor(filterDesc.get(), maxDims, &fdtype, &fformat, &fnbDims, fdims));
+            add(fdtype); add(fformat); add(fnbDims);
+            for (int i = 0; i < fnbDims; i++) add(fdims[i]);
+            key += '|';
+
+            int arrayLength = 0; int pads[maxConvDims], strides[maxConvDims], dilations[maxConvDims];
+            cudnnConvolutionMode_t mode; cudnnDataType_t computeType;
+            CUDA4DNN_CHECK_CUDNN(cudnnGetConvolutionNdDescriptor(convDesc.get(), maxConvDims, &arrayLength,
+                                                                 pads, strides, dilations, &mode, &computeType));
+            add(mode); add(computeType); add(arrayLength);
+            for (int i = 0; i < arrayLength; i++) { add(pads[i]); add(strides[i]); add(dilations[i]); }
+            int groups = 1;
+            CUDA4DNN_CHECK_CUDNN(cudnnGetConvolutionGroupCount(convDesc.get(), &groups));
+            cudnnMathType_t math = CUDNN_DEFAULT_MATH;
+            CUDA4DNN_CHECK_CUDNN(cudnnGetConvolutionMathType(convDesc.get(), &math));
+            add(groups); add(math);
+            return key;
+        }
+
+        struct CachedAlgo { cudnnConvolutionFwdAlgo_t algo; std::size_t workspace; };
+
+        // shared by every net in the process, so a model loaded twice is measured once
+        static std::map<std::string, CachedAlgo>& algoCache(std::mutex*& lock)
+        {
+            static std::mutex m;
+            static std::map<std::string, CachedAlgo> cache;
+            lock = &m;
+            return cache;
+        }
+
+        static bool lookupConvAlgo(const std::string& key, cudnnConvolutionFwdAlgo_t& algo_, std::size_t& ws)
+        {
+            std::mutex* m = nullptr;
+            std::map<std::string, CachedAlgo>& cache = algoCache(m);
+            std::lock_guard<std::mutex> guard(*m);
+            auto it = cache.find(key);
+            if (it == cache.end())
+                return false;
+            algo_ = it->second.algo;
+            ws = it->second.workspace;
+            return true;
+        }
+
+        static void storeConvAlgo(const std::string& key, cudnnConvolutionFwdAlgo_t algo_, std::size_t ws)
+        {
+            std::mutex* m = nullptr;
+            std::map<std::string, CachedAlgo>& cache = algoCache(m);
+            std::lock_guard<std::mutex> guard(*m);
+            cache[key] = CachedAlgo{ algo_, ws };
+        }
+#endif
     };
 
     /** gives the shape of the output tensor of convolution

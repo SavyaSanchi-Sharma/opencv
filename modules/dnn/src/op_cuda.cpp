@@ -9,6 +9,7 @@
 #include "cuda4dnn/init.hpp"
 #include "net_impl.hpp"
 #include <opencv2/dnn/layer.details.hpp>
+#include <cstring>
 
 namespace cv { namespace dnn {
 CV__DNN_INLINE_NS_BEGIN
@@ -49,7 +50,9 @@ public:
 
         cuda4dnn::csl::Workspace& ws = *reinterpret_cast<cuda4dnn::csl::Workspace*>(workspace);
         // a dynamic op's node bakes in input values (e.g. Slice offsets) that change without a new shape
-        if (!node || impl->dynamicOutputShapes()) {
+        // checked on every forward, so a node built after finalize() also records the values it saw
+        const bool valuesChanged = impl->dynamicOutputShapes() && hostValuesChanged();
+        if (!node || valuesChanged) {
             impl->preferableTarget = preferableTarget;  // initCUDA may pick FP16/FP32 by target
             cuda4dnn::csl::CSLContext context = *reinterpret_cast<cuda4dnn::csl::CSLContext*>(ctx);
             node = impl->initCUDA(&context, inputs_, outputs_);
@@ -65,6 +68,43 @@ public:
     void* ctx;
     Ptr<BackendNode> node;
     Ptr<CUDABackendNode> cudaNode;
+
+private:
+    // The host copies of the inputs readsInputOnHost() lists, as the current node was built from.
+    // forwardGraph() downloads them before shape inference, so argTensor() holds this forward's values.
+    std::vector<Mat> builtFromValues;
+
+    bool hostValuesChanged()
+    {
+        Net::Impl* netimpl = getNetImpl(impl.get());
+        if (!netimpl)
+            return true;
+        bool changed = false;
+        size_t k = 0;
+        for (size_t j = 0; j < impl->inputs.size(); j++) {
+            // an optional input the model leaves out never changes
+            if (impl->inputs[j].empty() || !readsInputOnHost(*impl, j))
+                continue;
+            const Mat& cur = netimpl->argTensor(impl->inputs[j]);
+            // the first forward has nothing to compare against
+            const bool seen = k < builtFromValues.size();
+            if (!seen)
+                builtFromValues.emplace_back();
+            Mat& prev = builtFromValues[k];
+            // copyTo() of an empty tensor drops its type, so two empty values compare equal by emptiness
+            const bool same = seen &&
+                              ((cur.empty() && prev.empty()) ||
+                               (prev.type() == cur.type() && prev.shape() == cur.shape() && cur.isContinuous() &&
+                                std::memcmp(prev.data, cur.data, cur.total() * cur.elemSize()) == 0));
+            if (!same) {
+                cur.copyTo(prev);
+                changed = true;
+            }
+            k++;
+        }
+        // an op that lists no host input keeps the old behaviour: rebuild on every forward
+        return changed || k == 0;
+    }
 };
 
 void registerCudaCommonExecs()

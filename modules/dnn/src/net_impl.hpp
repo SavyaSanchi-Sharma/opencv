@@ -136,6 +136,7 @@ struct Net::Impl : public detail::NetImplBase
     std::vector<ArgData> args;
     std::vector<Mat> __tensors__;
     std::vector<int> bufidxs;
+    size_t sizedArgsAtPlan = 0;  // temps whose size assignBuffers() knew when it last ran
     std::vector<Mat> buffers;
     std::vector<Mat> scratchBufs;
     // interior tensors kept alive for forward-to-layer
@@ -348,11 +349,23 @@ struct Net::Impl : public detail::NetImplBase
     std::vector<uchar> cudaPooledArg;
     bool cudaWholeGraph = false;  // every op of the main graph runs on CUDA, so a forward can be recorded
     bool cudaAnyOp = false;       // some op runs on CUDA
+    // every dynamic op of the main graph is sized from constants and shapes only, so the same input
+    // shapes always give the same recorded work
+    bool cudaGraphRecordable = false;
+    bool cudaRecording = false;      // a CUDA Graph capture is open on the stream
+    bool cudaGraphDisabled = false;  // a capture failed once; this net runs without recording from then on
     void planCudaBuffers();
     // the main graph's forward recorded as one CUDA Graph, and the input shapes it was recorded for
     cudaGraphExec_t cudaGraphExec = nullptr;
     std::vector<MatShape> cudaGraphInputShapes;
+    // host values the recorded graph copies to the device: the graph keeps their addresses and
+    // reads them again on every replay, so they live exactly as long as the graph
+    std::vector<Mat> cudaGraphHostValues;
     void cudaGraphReset();
+    // After running out of device memory: plan the buffers again with the sizes the forward has
+    // learned since the last plan, and free the device pool. False when nothing new was learned.
+    bool replanBuffersBySize();
+    int bufferReplans = 0;
 
     // Device element type for a host tensor (half for float tensors under the FP16 target).
     int cudaDeviceType(const Mat& hostMat) const;
@@ -627,6 +640,9 @@ inline Net::Impl* getNetImpl(const LayerInfo* op)
 {
     return reinterpret_cast<Net::Impl*>(op->netimpl);
 }
+
+//! True if a dynamic op reads the value of input @p j on the host to size its outputs.
+bool readsInputOnHost(const LayerInfo& op, size_t j);
 
 Net readNetFromONNX2(const String&, bool mapExternalData);
 Net readNetFromONNX2(const char*, size_t);
