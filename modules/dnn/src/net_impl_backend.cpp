@@ -324,9 +324,7 @@ void Net::Impl::setPreferableBackend(Net& net, int backendId)
             if (preferableBackend != backendId) {
                 preferableBackend = backendId;
                 finalized = false;  // re-select per-op executors on next finalize()
-#ifdef HAVE_CUDA
-                cudaFailed = false;
-#endif
+                accelFailures.clear();  // a failure on the old backend says nothing about the new one
             }
             return;
         }
@@ -384,7 +382,7 @@ void Net::Impl::setPreferableTarget(int targetId)
             if (preferableTarget != targetId) {
                 preferableTarget = targetId;
                 finalized = false;  // re-select per-op executors on next finalize()
-                cudaFailed = false;
+                accelFailures.clear();  // a failure on the old target says nothing about the new one
             }
             return;
         }
