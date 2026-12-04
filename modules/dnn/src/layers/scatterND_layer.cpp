@@ -6,8 +6,13 @@
 #include "../op_inf_engine.hpp"
 #include "../ie_ngraph.hpp"
 #include "layers_common.hpp"
+#include "../op_cuda.hpp"
+#ifdef HAVE_CUDA
+#include "../cuda4dnn/primitives/scatter_nd.hpp"
+#endif
 
 #include <algorithm> // for std::max & std::min
+#include <atomic>
 
 namespace cv { namespace dnn {
 
@@ -44,9 +49,31 @@ public:
 
     virtual bool supportBackend(int backendId) CV_OVERRIDE
     {
+#ifdef HAVE_CUDA
+        // the CUDA kernel only overwrites, it has no reduction
+        if (backendId == DNN_BACKEND_CUDA)
+            return this->inputs.size() == 3 && reduction == REDUCTION::NONE;
+#endif
         return backendId == DNN_BACKEND_OPENCV ||
                (backendId == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH && reduction == REDUCTION::NONE);
     }
+
+#ifdef HAVE_CUDA
+    Ptr<BackendNode> initCUDA(void* context_,
+                              InputArrayOfArrays inputs_arr,
+                              InputArrayOfArrays) CV_OVERRIDE
+    {
+        auto context = reinterpret_cast<cuda4dnn::csl::CSLContext*>(context_);
+        // without a reduction the scatter only moves bytes, so bool runs on the uint8 kernel
+        const int dataType = inputs_arr.type(0) == CV_Bool ? CV_8U : inputs_arr.type(0);
+        if (inputs_arr.depth(1) == CV_32S)
+            return make_cuda_node_with_indices<cuda4dnn::ScatterNDOp, int32_t>(preferableTarget, dataType,
+                                                                                std::move(context->stream));
+        CV_CheckDepthEQ(inputs_arr.depth(1), CV_64S, "ScatterND: indices must be int32 or int64");
+        return make_cuda_node_with_indices<cuda4dnn::ScatterNDOp, int64_t>(preferableTarget, dataType,
+                                                                            std::move(context->stream));
+    }
+#endif
 
     virtual bool getMemoryShapes(const std::vector<MatShape> &inputs,
                                  const int requiredOutputs,
@@ -132,38 +159,52 @@ public:
         for (int i = indices_mat_ndims - 1; i < updates_mat_ndims; i++)
             updates_size *= updates_mat_shape[i];
 
+        std::atomic<bool> outOfRange(false);
         auto fn = [&](const Range &r) {
-            size_t input_offset = 0,
-                   indices_offset = r.start * indices_last_dim,
-                   updates_offset = r.start * updates_size;
-            for (int i = r.start; i < r.end; i++) {
-                const T_INDEX* indices = indices_mat.ptr<const T_INDEX>();
-                const T* updates = updates_mat.ptr<const T>();
-                T* output = output_mat.ptr<T>();
-
-                input_offset = 0;
-                indices += indices_offset;
+            if (outOfRange.load(std::memory_order_relaxed))
+                return;
+            size_t indices_offset = static_cast<size_t>(r.start) * indices_last_dim,
+                   updates_offset = static_cast<size_t>(r.start) * updates_size;
+            const T_INDEX* indices_base = indices_mat.ptr<const T_INDEX>();
+            const T* updates_base = updates_mat.ptr<const T>();
+            T* output_base = output_mat.ptr<T>();
+            bool localOutOfRange = false;
+            for (int i = r.start; i < r.end && !localOutOfRange; i++) {
+                const T_INDEX* indices = indices_base + indices_offset;
+                size_t input_offset = 0;
                 for (int j = 0; j < indices_last_dim; j++) {
-                    int index = *(indices + j);
-                    index = (index + input_mat_shape[j]) % input_mat_shape[j];
-                    CV_Assert(index < input_mat_shape[j] && index >= 0);
-                    input_offset += index * input_mat_step[j];
+                    const int64_t dim = input_mat_shape[j];
+                    int64_t index = static_cast<int64_t>(indices[j]);
+                    if (index < 0)
+                        index += dim;
+                    if (index < 0 || index >= dim) {
+                        localOutOfRange = true;
+                        break;
+                    }
+                    input_offset += static_cast<size_t>(index) * input_mat_step[j];
                 }
+                if (localOutOfRange)
+                    break;
 
-                updates += updates_offset;
-                output += input_offset;
-                for (int j = 0; j < updates_size; j++) {
+                const T* updates = updates_base + updates_offset;
+                T* output = output_base + input_offset;
+                for (size_t j = 0; j < updates_size; j++) {
                     output[j] = reduce_operation(output[j], updates[j]);
                 }
 
                 indices_offset += indices_last_dim;
                 updates_offset += updates_size;
             }
+            if (localOutOfRange)
+                outOfRange.store(true, std::memory_order_relaxed);
         };
 
         size_t total = (size_t)(indices_mat.total() / indices_last_dim);
         double nstripes = (size_t)total * (indices_last_dim + updates_size) * (1 / 1024.0);
         parallel_for_(Range(0, total), fn, nstripes);
+
+        if (outOfRange.load(std::memory_order_relaxed))
+            CV_Error(Error::StsOutOfRange, "ScatterND: index out of range");
     }
 
     template<typename... Args>
