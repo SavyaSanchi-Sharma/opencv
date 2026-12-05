@@ -59,6 +59,41 @@ PERF_TEST_P( TestWarpAffine, WarpAffine,
     SANITY_CHECK(dst, 1);
 }
 
+// INTER_CUBIC is not supported for half depths
+CV_ENUM(HalfWarpInter, INTER_LINEAR, INTER_LANCZOS4)
+
+typedef TestBaseWithParam< tuple<Size, HalfWarpInter, MatType> > TestWarpAffineHalf;
+
+// values in [0, 1) keep fp16 away from its overflow range
+static Mat halfWarpSrc(Size sz, int type)
+{
+    Mat src(sz, type);
+    randu(src, Scalar::all(0), Scalar::all(1));
+    return src;
+}
+
+// the fp32 rows are the reference for the half rows
+PERF_TEST_P( TestWarpAffineHalf, WarpAffineHalf,
+             Combine(
+                Values( szVGA, sz720p, sz1080p ),
+                HalfWarpInter::all(),
+                Values( CV_16FC1, CV_16FC3, CV_16BFC1, CV_16BFC3, CV_32FC1, CV_32FC3 )
+             )
+)
+{
+    Size sz = get<0>(GetParam()), szSrc(512, 512);
+    int interType = get<1>(GetParam());
+    int type = get<2>(GetParam());
+
+    Mat src = halfWarpSrc(szSrc, type), dst(sz, type);
+    Mat warpMat = getRotationMatrix2D(Point2f(src.cols/2.f, src.rows/2.f), 30., 2.2);
+    declare.in(src).out(dst);
+
+    TEST_CYCLE() warpAffine( src, dst, warpMat, sz, interType, BORDER_CONSTANT );
+
+    SANITY_CHECK_NOTHING();
+}
+
 PERF_TEST_P(TestWarpAffine, WarpAffineManyChannels,
             Combine(Values(Size(256, 256), Size(512, 512), Size(1024, 1024)),
                     Values(INTER_LINEAR), BorderMode::all(),
@@ -186,6 +221,64 @@ PERF_TEST_P( TestRemap, map1_32fc2,
     TEST_CYCLE()
     {
         remap(source, destination, map_x, map_y, interpolationType, borderMode);
+    }
+
+    SANITY_CHECK_NOTHING();
+}
+
+CV_ENUM(BorderModeCubic, BORDER_CONSTANT, BORDER_REPLICATE, BORDER_TRANSPARENT)
+typedef TestBaseWithParam< tuple<Size, BorderModeCubic, MatType> > TestWarpCubic;
+
+PERF_TEST_P( TestWarpCubic, remap_random_map,
+             Combine(
+                 Values( szVGA, sz1080p ),
+                 BorderModeCubic::all(),
+                 Values(CV_8UC1, CV_8UC3, CV_8UC4)
+                 )
+             )
+{
+    Size size = get<0>(GetParam());
+    int borderMode = get<1>(GetParam());
+    int type = get<2>(GetParam());
+    Size srcSize(640, 640);
+    Mat source(srcSize, type), destination(size, type);
+    Mat map_x(size, CV_32F), map_y(size, CV_32F);
+
+    declare.in(source, destination, WARMUP_RNG);
+    theRNG().fill(map_x, RNG::UNIFORM, 0.f, (float)srcSize.width);
+    theRNG().fill(map_y, RNG::UNIFORM, 0.f, (float)srcSize.height);
+
+    TEST_CYCLE()
+    {
+        remap(source, destination, map_x, map_y, INTER_CUBIC, borderMode);
+    }
+
+    SANITY_CHECK_NOTHING();
+}
+
+PERF_TEST_P( TestWarpCubic, warpAffine,
+             Combine(
+                 Values( szVGA, sz1080p ),
+                 BorderModeCubic::all(),
+                 Values(CV_8UC1, CV_8UC3, CV_8UC4)
+                 )
+             )
+{
+    Size size = get<0>(GetParam());
+    int borderMode = get<1>(GetParam());
+    int type = get<2>(GetParam());
+    Size srcSize(512, 512);
+    Mat source(srcSize, type), destination(size, type);
+    Point2f srcCenter(srcSize.width*0.5f, srcSize.height*0.5f);
+    Mat M = getRotationMatrix2D(srcCenter, 2., 1.5);
+    M.at<double>(0, 2) += size.width*0.5 - srcCenter.x;
+    M.at<double>(1, 2) += size.height*0.5 - srcCenter.y;
+
+    declare.in(source, destination, WARMUP_RNG);
+
+    TEST_CYCLE()
+    {
+        warpAffine(source, destination, M, size, INTER_CUBIC, borderMode);
     }
 
     SANITY_CHECK_NOTHING();

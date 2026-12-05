@@ -785,6 +785,127 @@ INSTANTIATE_TEST_CASE_P(ImgProc, Imgproc_RemapRelative, testing::Combine(
     testing::Values((int)BORDER_CONSTANT, (int)BORDER_REPLICATE, (int)BORDER_WRAP, (int)BORDER_REFLECT, (int)BORDER_REFLECT_101),
     testing::Values(false, true)));
 
+typedef testing::TestWithParam<int> Remap_HalfFloat;
+
+TEST_P(Remap_HalfFloat, accuracy_vs_fp32)
+{
+    const int depth = GetParam();
+    const double tol = depth == CV_16F ? 1e-3 : 8e-3;
+
+    // INTER_CUBIC omitted: remap has it only in the gen-3 kernels, not the tables
+    const int interps[] = { INTER_NEAREST, INTER_LINEAR, INTER_LANCZOS4 };
+    const int borders[] = { BORDER_CONSTANT, BORDER_REPLICATE, BORDER_REFLECT_101 };
+
+    const Size size(64, 48);
+    RNG& rng = theRNG();
+
+    for (int cn = 1; cn <= 4; cn++)
+    {
+        Mat src32(size, CV_MAKETYPE(CV_32F, cn)), srcHalf, ref32;
+        rng.fill(src32, cv::RNG::UNIFORM, Scalar::all(0), Scalar::all(1));
+        src32.convertTo(srcHalf, CV_MAKETYPE(depth, cn));
+        srcHalf.convertTo(ref32, CV_MAKETYPE(CV_32F, cn));
+
+        Mat mapRelX(size, CV_32FC1), mapRelY(size, CV_32FC1);
+        for (int y = 0; y < size.height; y++)
+            for (int x = 0; x < size.width; x++)
+            {
+                mapRelX.at<float>(y, x) = 1.7f * std::sin(y * 0.13f) - 0.25f;
+                mapRelY.at<float>(y, x) = 1.3f * std::cos(x * 0.11f) - 0.25f;
+            }
+        Mat mapAbsX = mapRelX.clone(), mapAbsY = mapRelY.clone();
+        mapAbsX.forEach<float>([](float& p, const int* pos) { p += (float)pos[1]; });
+        mapAbsY.forEach<float>([](float& p, const int* pos) { p += (float)pos[0]; });
+
+        for (int ii = 0, ni = (int)(sizeof(interps) / sizeof(interps[0])); ii < ni; ii++)
+            for (int bi = 0, nb = (int)(sizeof(borders) / sizeof(borders[0])); bi < nb; bi++)
+                for (int relative = 0; relative <= 1; relative++)  // relative reaches row 1 of each table
+                {
+                    const int interp = interps[ii];
+                    const int border = borders[bi];
+                    const int flags = interp | (relative ? WARP_RELATIVE_MAP : 0);
+                    const Mat& mxf = relative ? mapRelX : mapAbsX;
+                    const Mat& myf = relative ? mapRelY : mapAbsY;
+
+                    // half snaps float maps to 1/32 px, the same as CV_16SC2
+                    Mat mx, my;
+                    const bool nn = (interp == INTER_NEAREST);
+                    cv::convertMaps(mxf, myf, mx, my, CV_16SC2, nn);
+
+                    SCOPED_TRACE(cv::format("depth=%d cn=%d interp=%d border=%d relative=%d",
+                                            depth, cn, interp, border, relative));
+
+                    Mat actual, expected, actual32;
+                    ASSERT_NO_THROW(cv::remap(srcHalf, actual, mx, my, flags, border));
+                    ASSERT_EQ(depth, actual.depth());
+                    ASSERT_EQ(size, actual.size());
+
+                    cv::remap(ref32, expected, mx, my, flags, border);
+                    actual.convertTo(actual32, CV_MAKETYPE(CV_32F, cn));
+
+                    EXPECT_LE(cvtest::norm(actual32, expected, NORM_INF), tol);
+
+                    // float maps, the common call
+                    Mat actualF, actualF32;
+                    ASSERT_NO_THROW(cv::remap(srcHalf, actualF, mxf, myf, flags, border));
+                    actualF.convertTo(actualF32, CV_MAKETYPE(CV_32F, cn));
+
+                    EXPECT_LE(cvtest::norm(actualF32, expected, NORM_INF), tol);
+                }
+    }
+}
+
+// no cross-depth compare: hal::warpAffine has a per-type fast path for 32F
+TEST_P(Remap_HalfFloat, warps_exact_transforms)
+{
+    const int depth = GetParam();
+
+    const Size size(64, 48);
+    RNG& rng = theRNG();
+    Mat src32(size, CV_32FC1), src;
+    rng.fill(src32, cv::RNG::UNIFORM, Scalar::all(0), Scalar::all(1));
+    src32.convertTo(src, depth);
+
+    const int interps[] = { INTER_NEAREST, INTER_LINEAR };
+
+    for (int ii = 0; ii < 2; ii++)
+    {
+        const int interp = interps[ii];
+        SCOPED_TRACE(cv::format("depth=%d interp=%d", depth, interp));
+
+        Mat identity, shifted, persp;
+        ASSERT_NO_THROW(cv::warpAffine(src, identity,
+                                       Mat(Matx23d(1, 0, 0, 0, 1, 0)), size, interp));
+        ASSERT_EQ(depth, identity.depth());
+        ASSERT_EQ(size, identity.size());
+        EXPECT_EQ(0, cvtest::norm(identity, src, NORM_INF));
+
+        ASSERT_NO_THROW(cv::warpAffine(src, shifted,
+                                       Mat(Matx23d(1, 0, 3, 0, 1, 2)), size, interp));
+        Rect roi(3, 2, size.width - 3, size.height - 2);
+        EXPECT_EQ(0, cvtest::norm(shifted(roi),
+                                  src(Rect(0, 0, roi.width, roi.height)), NORM_INF));
+
+        ASSERT_NO_THROW(cv::warpPerspective(src, persp,
+                                            Mat(Matx33d(1, 0, 0, 0, 1, 0, 0, 0, 1)),
+                                            size, interp));
+        ASSERT_EQ(depth, persp.depth());
+        EXPECT_EQ(0, cvtest::norm(persp, src, NORM_INF));
+    }
+}
+
+// delete when the gen-3 bicubic kernels gain half specialisations
+TEST_P(Remap_HalfFloat, inter_cubic_is_not_supported_yet)
+{
+    const int depth = GetParam();
+    Mat src(32, 32, CV_MAKETYPE(depth, 1), Scalar::all(0)), dst;
+    Mat mx(32, 32, CV_32FC1, Scalar::all(4)), my(32, 32, CV_32FC1, Scalar::all(4));
+
+    EXPECT_THROW(cv::remap(src, dst, mx, my, INTER_CUBIC), cv::Exception);
+}
+
+INSTANTIATE_TEST_CASE_P(ImgProc, Remap_HalfFloat, testing::Values(CV_16F, CV_16BF));
+
 //////////////////////////////////////////////////////////////////////////
 
 TEST(Imgproc_Remap, accuracy) { CV_RemapTest test; test.safe_run(); }
@@ -892,6 +1013,23 @@ TEST(Resize, Area_half)
     }
 }
 
+TEST(Resize, Area_fractional_rounds_to_half)
+{
+    Mat src = Mat::zeros(12, 12, CV_8UC4);
+    src.col(2).setTo(Scalar(0, 255, 0, 0));
+    const double scale = 0.477582;
+    Mat dst;
+
+    // The third column contributes round(255 * (1 - 2 * scale)) = 11.
+    cv::resize(src, dst, Size(), scale, 0.5, INTER_AREA);
+    ASSERT_EQ(Size(6, 6), dst.size());
+    EXPECT_EQ(11, dst.at<Vec4b>(0, 0)[1]);
+
+    cv::resize(src.t(), dst, Size(), 0.5, scale, INTER_AREA);
+    ASSERT_EQ(Size(6, 6), dst.size());
+    EXPECT_EQ(11, dst.at<Vec4b>(0, 0)[1]);
+}
+
 TEST(Resize, lanczos4_regression_16192)
 {
     Size src_size(11, 17);
@@ -975,6 +1113,95 @@ TEST(Resize, horizontal_upscale_left_edge_regression)
         EXPECT_LE(maxdiff, 3.0);
     }
 }
+
+typedef testing::TestWithParam<int> Resize_HalfFloat;
+
+// CV_16F / CV_16BF storage runs with a float work type, so the only difference
+// from an all-float run is the rounding of each output store. The reference is
+// therefore the same resize over the same values widened back to CV_32F.
+TEST_P(Resize_HalfFloat, accuracy_vs_fp32)
+{
+    const int depth = GetParam();
+    const double tol = depth == CV_16F ? 2e-3 : 1.6e-2;
+
+    const int interps[] = { INTER_NEAREST, INTER_LINEAR, INTER_CUBIC, INTER_AREA,
+                            INTER_LANCZOS4, INTER_LINEAR_EXACT, INTER_NEAREST_EXACT };
+    const Size dsizes[] = { Size(128, 128),   // upscale              -> linear/cubic/lanczos4 tabs
+                            Size(32, 32),     // exact 2x downscale   -> areafast_tab
+                            Size(19, 23) };   // fractional downscale -> area_tab
+
+    RNG& rng = theRNG();
+
+    for (int cn = 1; cn <= 4; cn++)
+    {
+        Mat src32(64, 64, CV_MAKETYPE(CV_32F, cn)), srcHalf, ref32;
+        rng.fill(src32, cv::RNG::UNIFORM, Scalar::all(0), Scalar::all(1));
+        src32.convertTo(srcHalf, CV_MAKETYPE(depth, cn));
+        srcHalf.convertTo(ref32, CV_MAKETYPE(CV_32F, cn));
+
+        for (int si = 0, nsizes = (int)(sizeof(dsizes) / sizeof(dsizes[0])); si < nsizes; si++)
+            for (int ii = 0, ninterps = (int)(sizeof(interps) / sizeof(interps[0])); ii < ninterps; ii++)
+            {
+                const Size dsize = dsizes[si];
+                const int interp = interps[ii];
+                SCOPED_TRACE(cv::format("depth=%d cn=%d dsize=%dx%d interp=%d",
+                                        depth, cn, dsize.width, dsize.height, interp));
+
+                Mat actual, expected, actual32;
+                ASSERT_NO_THROW(cv::resize(srcHalf, actual, dsize, 0, 0, interp));
+                ASSERT_EQ(depth, actual.depth());
+                ASSERT_EQ(dsize, actual.size());
+
+                cv::resize(ref32, expected, dsize, 0, 0, interp);
+                actual.convertTo(actual32, CV_MAKETYPE(CV_32F, cn));
+
+                EXPECT_LE(cvtest::norm(actual32, expected, NORM_INF), tol);
+            }
+    }
+}
+
+// INTER_LINEAR_EXACT has no bit-exact kernel for float depths, so cv::resize
+// redirects them to INTER_LINEAR. The half depths were missing from that
+// redirect and reached linear_exact_tab[CV_16F] == 0.
+TEST_P(Resize_HalfFloat, linear_exact_falls_back_to_linear)
+{
+    const int depth = GetParam();
+
+    Mat src32(20, 20, CV_32FC1), src;
+    RNG& rng = theRNG();
+    rng.fill(src32, cv::RNG::UNIFORM, Scalar::all(0), Scalar::all(1));
+    src32.convertTo(src, depth);
+
+    Mat viaExact, viaLinear;
+    ASSERT_NO_THROW(cv::resize(src, viaExact, Size(10, 10), 0, 0, INTER_LINEAR_EXACT));
+    cv::resize(src, viaLinear, Size(10, 10), 0, 0, INTER_LINEAR);
+
+    ASSERT_EQ(depth, viaExact.depth());
+    EXPECT_EQ(0, cvtest::norm(viaExact, viaLinear, NORM_INF));
+}
+
+// The redirect must not swallow the other interpolation methods: only
+// INTER_LINEAR_EXACT is rewritten, everything else reaches its own table.
+TEST_P(Resize_HalfFloat, non_exact_interpolation_is_not_rewritten)
+{
+    const int depth = GetParam();
+
+    Mat src32(32, 32, CV_32FC1), src;
+    RNG& rng = theRNG();
+    rng.fill(src32, cv::RNG::UNIFORM, Scalar::all(0), Scalar::all(1));
+    src32.convertTo(src, depth);
+
+    Mat linear, cubic, lanczos4;
+    cv::resize(src, linear,   Size(64, 64), 0, 0, INTER_LINEAR);
+    cv::resize(src, cubic,    Size(64, 64), 0, 0, INTER_CUBIC);
+    cv::resize(src, lanczos4, Size(64, 64), 0, 0, INTER_LANCZOS4);
+
+    EXPECT_GT(cvtest::norm(cubic, linear, NORM_INF), 0);
+    EXPECT_GT(cvtest::norm(lanczos4, linear, NORM_INF), 0);
+    EXPECT_GT(cvtest::norm(lanczos4, cubic, NORM_INF), 0);
+}
+
+INSTANTIATE_TEST_CASE_P(Imgproc, Resize_HalfFloat, testing::Values(CV_16F, CV_16BF));
 
 TEST(Imgproc_Warp, multichannel)
 {
@@ -1320,7 +1547,7 @@ TEST(Imgproc_Remap, lanczos4_unsupported_depth)
 {
     Mat_<float> mapx({2, 2}, {0, 1, 0, 1});
     Mat_<float> mapy({2, 2}, {0, 0, 1, 1});
-    for (int depth : {CV_16BF, CV_Bool, CV_64U, CV_64S, CV_32U, CV_8F_E4M3FN, CV_8F_E4M3FNUZ})
+    for (int depth : {CV_Bool, CV_64U, CV_64S, CV_32U, CV_8F_E4M3FN, CV_8F_E4M3FNUZ})
     {
         Mat src(2, 2, CV_MAKETYPE(depth, 1), Scalar::all(0)), dst;
         EXPECT_THROW(remap(src, dst, mapx, mapy, INTER_LANCZOS4), cv::Exception) << "depth=" << depth;
@@ -1668,6 +1895,102 @@ TEST_P(Imgproc_GetRectSubPix_Border, regression_30301)
 
 INSTANTIATE_TEST_CASE_P(/**/, Imgproc_GetRectSubPix_Border, testing::Values(
     testing::make_tuple(CV_8U, CV_8U), testing::make_tuple(CV_8U, CV_32F), testing::make_tuple(CV_32F, CV_32F)));
+
+static void cubicCoeffsRef(double x, double* c)
+{
+    const double A = -0.75;
+    c[0] = ((A*(x + 1) - 5*A)*(x + 1) + 8*A)*(x + 1) - 4*A;
+    c[1] = ((A + 2)*x - (A + 3))*x*x + 1;
+    c[2] = ((A + 2)*(1 - x) - (A + 3))*(1 - x)*(1 - x) + 1;
+    c[3] = 1 - c[0] - c[1] - c[2];
+}
+
+// Every channel of the source holds independent random values, so swapping or mixing
+// channels in the vectorized pixel fetch makes the result differ from the reference.
+typedef testing::TestWithParam<testing::tuple<int, int> > Imgproc_Remap_Cubic8U;
+
+TEST_P(Imgproc_Remap_Cubic8U, accuracy)
+{
+    const int cn = get<0>(GetParam());
+    const int borderType = get<1>(GetParam());
+    const Scalar borderValue(11, 22, 33, 44);
+    const Size srcSize(37, 29), dstSize(53, 41);
+    RNG& rng = theRNG();
+
+    // a submatrix, so that the source step is larger than its row
+    Mat srcBuf(srcSize.height + 4, srcSize.width + 6, CV_8UC(cn));
+    rng.fill(srcBuf, RNG::UNIFORM, 0, 256);
+    Mat src = srcBuf(Rect(3, 2, srcSize.width, srcSize.height));
+
+    // Most rows meet the SIMD inlier condition (ix0 < width - 3, iy0 < height - 5) for every pixel,
+    // so whole batches take the optimized path. Some rows stay inside the source but go below that
+    // limit, which sends their batches to the generic path. In the other modes, some rows also cross
+    // the border or lie entirely outside; with BORDER_TRANSPARENT the result there depends on the
+    // SIMD batch a pixel falls into, so that mode skips them.
+    const bool transparent = borderType == BORDER_TRANSPARENT;
+    Mat mapx(dstSize, CV_32F), mapy(dstSize, CV_32F);
+    rng.fill(mapx, RNG::UNIFORM, 1.f, srcSize.width - 2.01f);
+    rng.fill(mapy, RNG::UNIFORM, 1.f, srcSize.height - 4.01f);
+    for (int y = 2; y < dstSize.height; y += 6)
+        rng.fill(mapy.row(y), RNG::UNIFORM, srcSize.height - 4.f, srcSize.height - 2.01f);
+    if (!transparent)
+    {
+        for (int y = 1; y < dstSize.height; y += 5)
+        {
+            rng.fill(mapx.row(y), RNG::UNIFORM, -3.f, srcSize.width + 2.f);
+            rng.fill(mapy.row(y), RNG::UNIFORM, -3.f, srcSize.height + 2.f);
+        }
+        for (int y = 3; y < dstSize.height; y += 7)
+            mapy.row(y).setTo(Scalar(-100));
+    }
+
+    Mat dst0(dstSize, CV_8UC(cn));
+    rng.fill(dst0, RNG::UNIFORM, 0, 256);
+    Mat dst = dst0.clone();
+    remap(src, dst, mapx, mapy, INTER_CUBIC, borderType, borderValue);
+
+    Mat ref = dst0.clone();
+    for (int y = 0; y < dstSize.height; y++)
+    {
+        for (int x = 0; x < dstSize.width; x++)
+        {
+            const float sx = mapx.at<float>(y, x), sy = mapy.at<float>(y, x);
+            const int ix = cvFloor(sx) - 1, iy = cvFloor(sy) - 1;
+            const bool allOutside = ix + 3 < 0 || ix >= srcSize.width || iy + 3 < 0 || iy >= srcSize.height;
+            if (transparent && allOutside)
+                continue;
+            double wx[4], wy[4];
+            cubicCoeffsRef(sx - cvFloor(sx), wx);
+            cubicCoeffsRef(sy - cvFloor(sy), wy);
+            for (int c = 0; c < cn; c++)
+            {
+                double sum = 0;
+                for (int i = 0; i < 4; i++)
+                {
+                    for (int j = 0; j < 4; j++)
+                    {
+                        int yy = iy + i, xx = ix + j;
+                        double v;
+                        if ((unsigned)yy < (unsigned)srcSize.height && (unsigned)xx < (unsigned)srcSize.width)
+                            v = src.ptr<uchar>(yy)[xx*cn + c];
+                        else if (borderType == BORDER_REPLICATE)
+                            v = src.ptr<uchar>(std::clamp(yy, 0, srcSize.height - 1))[std::clamp(xx, 0, srcSize.width - 1)*cn + c];
+                        else
+                            v = borderValue[c];
+                        sum += wy[i]*wx[j]*v;
+                    }
+                }
+                ref.ptr<uchar>(y)[x*cn + c] = saturate_cast<uchar>(sum);
+            }
+        }
+    }
+
+    EXPECT_LE(cvtest::norm(dst, ref, NORM_INF), 2);
+}
+
+INSTANTIATE_TEST_CASE_P(/**/, Imgproc_Remap_Cubic8U, testing::Combine(
+    testing::Values(1, 3, 4),
+    testing::Values((int)BORDER_CONSTANT, (int)BORDER_REPLICATE, (int)BORDER_TRANSPARENT)));
 
 
 }} // namespace
