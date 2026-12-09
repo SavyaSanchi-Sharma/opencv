@@ -297,6 +297,51 @@ TEST(Layer_Test_QuantizeLinear, int4_per_tensor_saturates)
     }
 }
 
+// GatherBlockQuantized's optional zero_points was only shape-checked when its rank was
+// positive, so a rank-0 scalar slipped through getMemoryShapes. forward() then indexes it as
+// zp[x * zpStride + b / components], up to one packed byte per block per quantized row, and
+// read past the one-element tensor. A scalar is a concrete shape, so it is rejected now.
+TEST(Layer_Test_GatherBlockQuantized, scalar_zero_points_is_rejected)
+{
+    LayerParams lp;
+    lp.set("gather_axis", 0);
+    lp.set("quantize_axis", 1);
+    lp.set("block_size", 16);
+    lp.set("bits", 8);
+    Ptr<Layer> layer = LayerFactory::createLayerInstance("GatherBlockQuantized", lp);
+
+    const int G = 4, Q = 32, n_blk = 2;   // quantize_axis_dim = 32, block_size 16 -> 2 blocks
+    int dshape[2] = {G, Q};
+    Mat data(2, dshape, CV_8U, Scalar(0));
+    int ishape[1] = {1};
+    Mat indices(1, ishape, CV_32S, Scalar(G - 1));   // last row -> largest zero_points index
+    int sshape[2] = {G, n_blk};
+    Mat scales(2, sshape, CV_32F, Scalar(1.f));
+
+    std::vector<MatShape> outShapes, internals;
+    std::vector<MatShape> inShapes{shape(data), shape(indices), shape(scales), MatShape()};
+
+    // An unknown rank, as a non-constant zero_points input has during import: deferred, since
+    // allocateLayerOutputs() runs shape inference again with the concrete shape.
+    EXPECT_NO_THROW(layer->getMemoryShapes(inShapes, 1, outShapes, internals));
+
+    // A rank-0 scalar zero_points, where the valid shape is [G, n_blk].
+    inShapes[3] = MatShape::scalar();
+    EXPECT_THROW(layer->getMemoryShapes(inShapes, 1, outShapes, internals), cv::Exception);
+
+    // A correctly sized zero_points [G, n_blk] still runs.
+    Mat zp(2, sshape, CV_8U, Scalar(1));
+    inShapes[3] = shape(zp);
+    ASSERT_NO_THROW(layer->getMemoryShapes(inShapes, 1, outShapes, internals));
+
+    std::vector<cv::dnn::MatType> inTypes{CV_8U, CV_32S, CV_32F, CV_8U}, outTypes, internalTypes;
+    layer->getTypes(inTypes, 1, 0, outTypes, internalTypes);
+    std::vector<Mat> inputs{data, indices, scales, zp};
+    std::vector<Mat> outputs{Mat(outShapes[0], outTypes[0])}, intp;
+    layer->finalize(inputs, outputs);
+    EXPECT_NO_THROW(layer->forward(inputs, outputs, intp));
+}
+
 typedef testing::TestWithParam<tuple<Backend, Target> > Layer_Test_LogSoftmax;
 TEST_P(Layer_Test_LogSoftmax, DoesNotUnderflow)
 {
@@ -1559,6 +1604,86 @@ TEST(Layer_Attention, flash_with_mask)
         normAssert(ref.reshape(1, std::vector<int>{B, S, C}), out[0]);
     }
 }
+
+// Plain attention in double: Y[b, i, h*Dv + :] = softmax(Q K^T / scale) V, with K given transposed.
+static Mat referenceSDPA(const Mat& Q, const Mat& KT, const Mat& V, double scale)
+{
+    const int B = Q.size[0], H = Q.size[1], Sq = Q.size[2], D = Q.size[3];
+    const int Skv = V.size[2], Dv = V.size[3];
+    Mat Y(std::vector<int>{B, Sq, H * Dv}, CV_32F);
+    std::vector<double> s(Skv);
+    for (int b = 0; b < B; b++)
+        for (int h = 0; h < H; h++)
+            for (int i = 0; i < Sq; i++)
+            {
+                const float* q = Q.ptr<float>(b, h) + (size_t)i * D;
+                const float* kt = KT.ptr<float>(b, h);
+                const float* v = V.ptr<float>(b, h);
+                double mx = -DBL_MAX, sum = 0;
+                for (int j = 0; j < Skv; j++)
+                {
+                    double d = 0;
+                    for (int c = 0; c < D; c++)
+                        d += (double)q[c] * kt[(size_t)c * Skv + j];
+                    s[j] = d / scale;
+                    mx = std::max(mx, s[j]);
+                }
+                for (int j = 0; j < Skv; j++)
+                    sum += (s[j] = std::exp(s[j] - mx));
+                float* y = Y.ptr<float>(b, i) + h * Dv;
+                for (int c = 0; c < Dv; c++)
+                {
+                    double acc = 0;
+                    for (int j = 0; j < Skv; j++)
+                        acc += s[j] * v[(size_t)j * Dv + c];
+                    y[c] = (float)(acc / sum);
+                }
+            }
+    return Y;
+}
+
+// B, H, Sq, Skv, D, Dv, input range: several Q and K/V blocks (256), Dv != D and large scores.
+typedef testing::TestWithParam<tuple<int, int, int, int, int, int, float> > Test_SDPA_Accuracy;
+TEST_P(Test_SDPA_Accuracy, Accuracy)
+{
+    // Without MLAS the SDPA layer runs flashAttention(): the core engine kernel on AArch64, the generic loop elsewhere.
+    ScopedNoMlas noMlas;
+    const int B = get<0>(GetParam()), H = get<1>(GetParam()), Sq = get<2>(GetParam()), Skv = get<3>(GetParam());
+    const int D = get<4>(GetParam()), Dv = get<5>(GetParam());
+    const float range = get<6>(GetParam());
+    Mat Q(std::vector<int>{B, H, Sq, D}, CV_32F), KT(std::vector<int>{B, H, D, Skv}, CV_32F);
+    Mat V(std::vector<int>{B, H, Skv, Dv}, CV_32F);
+    RNG& rng = theRNG();
+    rng.fill(Q, RNG::UNIFORM, -range, range);
+    rng.fill(KT, RNG::UNIFORM, -range, range);
+    rng.fill(V, RNG::UNIFORM, -1.f, 1.f);
+    const double scale = std::sqrt((double)D);
+
+    LayerParams lp;
+    lp.type = "SDPA";
+    lp.name = "sdpa";
+    lp.set("scale", (float)scale);
+    Net net;
+    const int id = net.addLayer(lp.name, lp.type, lp);
+    net.connect(0, 0, id, 0);
+    net.connect(0, 1, id, 1);
+    net.connect(0, 2, id, 2);
+    net.setInputsNames({"q", "kt", "v"});
+    net.setInput(Q, "q");
+    net.setInput(KT, "kt");
+    net.setInput(V, "v");
+    Mat out = net.forward();
+
+    Mat ref = referenceSDPA(Q, KT, V, scale);
+    ASSERT_EQ(ref.total(), out.total());
+    EXPECT_LE(cvtest::norm(ref.reshape(1, 1), out.reshape(1, 1), NORM_INF), 2e-5);
+}
+INSTANTIATE_TEST_CASE_P(/**/, Test_SDPA_Accuracy, testing::Values(
+    make_tuple(1, 2, 7, 5, 16, 16, 1.f),
+    make_tuple(2, 3, 50, 50, 64, 64, 1.f),
+    make_tuple(1, 2, 300, 600, 48, 40, 1.f),
+    make_tuple(2, 2, 257, 513, 32, 24, 1.f),
+    make_tuple(1, 2, 64, 700, 64, 32, 6.f)));
 
 typedef testing::TestWithParam<tuple<Vec4i, Vec2i, bool> > Scale_untrainable;
 TEST_P(Scale_untrainable, Accuracy)

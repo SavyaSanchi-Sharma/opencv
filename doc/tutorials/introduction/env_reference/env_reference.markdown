@@ -75,6 +75,8 @@ import cv2 # variables set after this may not have effect
 | OPENCV_LIBVA_RUNTIME | file path | | libva for VA interoperability utils |
 | OPENCV_ENABLE_MEMALIGN | bool | true (except static analysis, memory sanitizer, fuzzying, _WIN32?) | enable aligned memory allocations |
 | OPENCV_BUFFER_AREA_ALWAYS_SAFE | bool | false | enable safe mode for multi-buffer allocations (each buffer separately) |
+| OPENCV_ACCEL_NVRTC_LIBRARY | path | | optional NVRTC library override, opened lazily for CUDA HAL JIT; failure selects CPU fallback |
+| OPENCV_ACCEL_HIPRTC_LIBRARY | path | | optional hiprtc library override, opened lazily for HIP HAL JIT; failure selects CPU fallback |
 | OPENCV_KMEANS_PARALLEL_GRANULARITY | num | 1000 | tune algorithm parallel work distribution parameter `parallel_for_(..., ..., ..., granularity)` |
 | OPENCV_DUMP_ERRORS | bool | true (Debug or Android), false (others) | print extra information on exception (log to Android) |
 | OPENCV_DUMP_CONFIG | bool | false | print build configuration to stderr (`getBuildInformation`) |
@@ -226,6 +228,7 @@ Some external dependencies can be detached into a dynamic library, which will be
 | OPENCV_DNN_CHECK_NAN_INF_RAISE_ERROR | bool | false | also raise exception when NaN check has failed |
 | OPENCV_DNN_ONNX_USE_LEGACY_NAMES | bool | false | use ONNX node names as-is instead of "onnx_node!${node_name}" |
 | OPENCV_DNN_CUSTOM_ONNX_TYPE_INCLUDE_DOMAIN_NAME | bool | true | prepend layer domain to layer types ("domain.type") |
+| OPENCV_DNN_MIN_SUBGRAPH_SIZE | num | 3 | CUDA: a run of consecutive CUDA ops shorter than this runs on CPU, to avoid host/device copies |
 | OPENCV_VULKAN_RUNTIME | file path | | set location of Vulkan runtime library for DNN Vulkan backend |
 | OPENCV_DNN_IE_SERIALIZE | bool | false | dump intermediate OpenVINO graph (default file names `${dump_base_name}_ngraph.xml`, `${dump_base_name}_ngraph.bin`) |
 | OPENCV_DNN_IE_EXTRA_PLUGIN_PATH | path | | path to extra OpenVINO plugins |

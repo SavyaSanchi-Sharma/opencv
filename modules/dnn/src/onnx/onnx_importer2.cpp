@@ -315,6 +315,7 @@ protected:
     void parseAttentionOnnxAi      (LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto);
     void parseMultiHeadAttention   (LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto);
     void parseGroupQueryAttention  (LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto);
+    void parseRotaryEmbeddingMS    (LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto);
     void parseSimplifiedLayerNormalization(LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto);
     void parseSkipSimplifiedLayerNorm(LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto);
     void parseCausalConvWithState  (LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto);
@@ -800,7 +801,8 @@ Net ONNXImporter2::parseModel()
     }
     netimpl->modelFormat = DNN_MODEL_ONNX;
     netimpl->originalLayout = DATA_LAYOUT_NCHW;
-    // netimpl->onnx_opset = onnx_opset;
+    auto opset_it = onnx_opset_map.find(str_domain_ai_onnx);
+    netimpl->onnx_opset = opset_it != onnx_opset_map.end() ? opset_it->second : -1;
 
     if (have_errors) {
         std::stringstream sstrm;
@@ -1808,6 +1810,7 @@ void ONNXImporter2::parsePRelu(LayerParams& layerParams, const opencv_onnx::Node
 void ONNXImporter2::parseLpNormalization(LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto)
 {
     layerParams.type = "NormalizeBBox";
+    layerParams.set("eps", 0.f);
     addLayer(layerParams, node_proto);
 }
 
@@ -3648,6 +3651,21 @@ void ONNXImporter2::parseGroupQueryAttention(LayerParams& params, const opencv_o
     addLayer(params, node_proto, (int)node_inputs.size());
 }
 
+// Operator spec: https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md#com.microsoft.RotaryEmbedding
+// Inputs are (input, position_ids, cos_cache, sin_cache); the layer takes ONNX-23's order with
+// position_ids last. onnxruntime ignores 'scale', and so does the layer.
+void ONNXImporter2::parseRotaryEmbeddingMS(LayerParams& params, const opencv_onnx::NodeProto& node_proto) {
+    CV_CheckEQ(node_proto.input_size(), 4, "com.microsoft RotaryEmbedding: expected 4 inputs");
+    for (int i = 0; i < 4; i++)
+        CV_CheckTrue(hasInput(node_proto, i),
+                     "com.microsoft RotaryEmbedding: input, position_ids, cos_cache and sin_cache are required");
+    CV_CheckEQ(params.get<int>("is_packed_batching", 0), 0,
+               "com.microsoft RotaryEmbedding: is_packed_batching is not supported");
+
+    node_inputs = {node_inputs[0], node_inputs[2], node_inputs[3], node_inputs[1]};
+    addLayer(params, node_proto, 4);
+}
+
 // SkipSimplifiedLayerNormalization = RMSNorm(input + skip [+ bias]) * gamma, decomposed here.
 // outputs: output, mean?, inv_std_var?, input_skip_bias_sum?
 void ONNXImporter2::parseSkipSimplifiedLayerNorm(LayerParams& params, const opencv_onnx::NodeProto& node_proto) {
@@ -4001,6 +4019,7 @@ void ONNXImporter2::buildDispatchMap_COM_MICROSOFT()
     dispatch["SkipSimplifiedLayerNormalization"] = &ONNXImporter2::parseSkipSimplifiedLayerNorm;
     dispatch["MatMulNBits"] = &ONNXImporter2::parseMatMulNBits;
     dispatch["GatherBlockQuantized"] = &ONNXImporter2::parseGatherBlockQuantized;
+    dispatch["RotaryEmbedding"] = &ONNXImporter2::parseRotaryEmbeddingMS;
 
     domain_dispatch_map[str_domain_com_microsoft] = dispatch;
 }
