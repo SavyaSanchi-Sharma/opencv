@@ -2995,7 +2995,9 @@ public:
 
     /** @brief Allocates new data on @p device (see cv::accel) unless the matrix already has the
     specified shape and type there. Data on another device is released, as data of another size
-    would be. For the CPU (an empty Device) the data is created as create() does. */
+    would be. For the CPU (an empty Device) the data is created as create() does.
+    USAGE_ALLOCATE_DEVICE_MEMORY asks for memory only kernels use, such as an operation's
+    temporaries: the CPU reaches it through a host copy, even on an integrated GPU. */
     void createOn(const accel::Device& device, const MatShape& shape, int type, UMatUsageFlags usageFlags = USAGE_DEFAULT);
     void createOn(const accel::Device& device, Size size, int type, UMatUsageFlags usageFlags = USAGE_DEFAULT);
 
