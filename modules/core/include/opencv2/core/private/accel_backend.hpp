@@ -121,6 +121,14 @@ public:
     /** @brief cv::warpAffine with its own @p M and @p flags (interpolation, WARP_INVERSE_MAP). */
     virtual bool warpAffine(const UMat& src, UMat& dst, InputArray M, int flags,
                             int borderType, const Scalar& borderValue, Stream& stream);
+    /** @brief cv::boxFilter into @p dst of the depth the caller created it with. @p anchor may be (-1, -1);
+    @p borderType may carry BORDER_ISOLATED. */
+    virtual bool boxFilter(const UMat& src, UMat& dst, Size ksize, Point anchor, bool normalize, int borderType,
+                           Stream& stream);
+    /** @brief cv::bilateralFilter, with @p sigmaColor and @p sigmaSpace above the 1e-6 under which it copies the
+    input. @p borderType may carry BORDER_ISOLATED. */
+    virtual bool bilateralFilter(const UMat& src, UMat& dst, int d, double sigmaColor, double sigmaSpace,
+                                 int borderType, Stream& stream);
 };
 
 /** @brief For the hooks of cv:: functions: whether the output @p dst of size @p size and type

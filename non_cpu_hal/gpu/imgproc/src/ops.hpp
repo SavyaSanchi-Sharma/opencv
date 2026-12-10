@@ -24,19 +24,29 @@ bool usableImage(const UMat& m)
            m.u->refcount == 0;
 }
 
+//! the shared memory a block may take on @p device
+size_t sharedBytesPerBlock(int device)
+{
+    int v = 0;
+    check(CV_GPU(DeviceGetAttribute)(&v, CV_GPU_ATTR_MAX_SHARED_PER_BLOCK, device), "DeviceGetAttribute");
+    return (size_t)v;
+}
+
 } // namespace
 
 }}} // namespace cv::accel::CV_GPU_NS
 
 #include "smooth.ops.hpp"
 #include "warp.ops.hpp"
+#include "box.ops.hpp"
+#include "bilateral.ops.hpp"
 
 namespace cv { namespace accel { namespace CV_GPU_NS {
 
 namespace {
 
 //! the imgproc operations: one mixin per family
-class GpuImgprocOps CV_FINAL : public GpuWarpOps<GpuSmoothOps<ImgprocOps> > {};
+class GpuImgprocOps CV_FINAL : public GpuBilateralOps<GpuBoxOps<GpuWarpOps<GpuSmoothOps<ImgprocOps> > > > {};
 
 } // namespace
 
