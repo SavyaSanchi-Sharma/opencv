@@ -3,8 +3,8 @@ Non-CPU HAL: accelerators behind cv:: functions {#non_cpu_hal}
 
 UMat data can be placed on an accelerator, such as a discrete GPU, an integrated GPU or an NPU.
 A cv:: function with an accelerator hook (cv::flip and cv::transpose in this version, and
-cv::GaussianBlur, cv::warpAffine, cv::boxFilter and cv::bilateralFilter on HIP devices) runs on
-the device of its input UMat if the
+cv::GaussianBlur, cv::warpAffine, cv::boxFilter, cv::bilateralFilter and cv::resize on HIP devices)
+runs on the device of its input UMat if the
 device's backend implements it, and on the CPU otherwise. Either
 way its output is created on the device, so a pipeline of such functions stays where its data
 is. Functions without a hook run on the CPU and create regular UMats for their outputs.
@@ -168,7 +168,7 @@ A built-in backend registers itself in `registry.cpp`; tests register theirs wit
   and `transpose`, in place too. Its devices, memory and streams (`src/accel/gpu/`) are written once for the
   CUDA and HIP runtimes, and so are its kernels and operations, which live in the non-CPU HAL,
   `non_cpu_hal/gpu/`, one folder per module laid out like the CPU HAL in `hal/ipp/`. A family of a
-  module (`flip`, `transpose`, `smooth`, `warp`, `box`, `bilateral`) has three files in its `src/`:
+  module (`flip`, `transpose`, `smooth`, `warp`, `box`, `bilateral`, `resize`) has three files in its `src/`:
   `<family>.hpp`, what its kernels and its operation share; `<family>.kernels.hpp`, its kernels,
   compiled in a translation unit of their own for AOT (`src/cuda/accel_<module>_<family>.cu`,
   `src/hip/accel_<module>_<family>.hip`) or embedded for JIT; and `<family>.ops.hpp`, its operation, compiled with the GPU
@@ -180,7 +180,7 @@ A built-in backend registers itself in `registry.cpp`; tests register theirs wit
   compiles its kernels at run time by default. `opencv_core` links `libamdhip64`, so ROCm must be installed
   wherever that build runs. It has the operations of the CUDA backend, from the same sources, and
   for imgproc `GaussianBlur` (bit-exact with the CPU for 8U and 16U), `warpAffine` with nearest
-  and linear interpolation, `boxFilter` and `bilateralFilter`, which have HIP kernels only.
+  and linear interpolation, `boxFilter`, `bilateralFilter` and `resize`, which have HIP kernels only.
   GaussianBlur runs in one pass of tiles,
   each filtered along rows into shared memory and then down its columns from there, which saves
   writing and reading a row buffer the size of the image; it runs in two passes through such a
@@ -194,8 +194,16 @@ A built-in backend registers itself in `registry.cpp`; tests register theirs wit
   CPU's vector loops do. bilateralFilter runs a thread per output pixel, with the CPU's weight
   tables built in the shared memory of each block and its sums taken in the CPU's order; its 8-bit
   results are within one of the CPU's own code. These two copy the input first when the output is
-  elsewhere in its buffer. The JIT families of such HIP-only kernels are listed in
-  `_accel_hip_families`.
+  elsewhere in its buffer. resize runs INTER_NEAREST, INTER_LINEAR, INTER_CUBIC and
+  INTER_AREA when it enlarges or shrinks by integer factors, with the classic parameters. Each block
+  computes the source coordinates and weights of its columns and rows once, as the CPU's tables
+  compute them, so INTER_NEAREST and 8-bit INTER_LINEAR and INTER_AREA are bit-exact; the other
+  weighted results follow the CPU's vector loops, an fma per tap in float. A thread computes 4 rows
+  (2 for INTER_CUBIC) of pixels under 4 bytes in whole 32-bit words, as a pixel per thread left the
+  kernels bound by the latency of their memory accesses. The CPU's choices of kernel are
+  kept: INTER_LINEAR at exactly half size averages 2x2 blocks, as INTER_AREA does. It copies the
+  input first when the output is elsewhere in its buffer. The JIT families of such HIP-only kernels
+  are listed in `_accel_hip_families`.
   How the kernels are compiled, and when they fall back to the CPU, is described below.
 
 ### GPU kernel compilation
@@ -230,7 +238,9 @@ against 0.2 s for one. An instance of GaussianBlur or warpAffine adds up to abou
 and one of boxFilter about 0.13 s; on a gfx1151, compiling all 99 of GaussianBlur took 8 s, all 9 of
 warpAffine 0.8 s and all 24 of boxFilter 3.3 s, so these compile what one call launches: one instance,
 or GaussianBlur's two passes together (0.2-0.35 s on first use with an empty compiler cache, 0.25-0.32 s
-for boxFilter).
+for boxFilter). resize has 96 instances, of about 13 ms each, and compiling all of them took 1.4 s
+with hiprtc on a gfx1151, so it also compiles the one instance a call launches (0.16-0.25 s on first
+use with an empty compiler cache).
 Different instances/devices can compile concurrently; launches of already compiled instances do not wait
 for an unrelated compile. Compilation and load failures are cached and warn once per compilation and
 device before CPU fallback. Actual
@@ -310,12 +320,12 @@ delay, so a missing wait shows up as wrong data, and work on freed memory or on 
 memory is counted. The `Core_Accel_GPU` tests run once for each GPU backend of the build (CUDA,
 HIP), on its first device when one is present, and `perf_accel.cpp` measures flip and transpose
 on the first CUDA or HIP device. The `Imgproc_Accel` tests compare GaussianBlur, out of place (one pass
-of tiles) and in place (two passes), warpAffine, boxFilter, out of place and in place, and
-bilateralFilter with the CPU on every device whose backend has imgproc operations (HIP), for every
-type the kernels take; bilateralFilter against the CPU's own code with IPP off, as IPP computes it
-differently. imgproc's `perf_accel.cpp` measures them on the first such device, with the host's cost
-per call (16x16 images) and a pipeline waited for once. Both fail when the CPU ran instead of the
-device.
+of tiles) and in place (two passes), warpAffine, boxFilter, out of place and in place, bilateralFilter,
+and resize, out of place and in place, with the CPU on every device whose backend has imgproc
+operations (HIP), for every type and interpolation the kernels take; bilateralFilter and resize against
+the CPU's own code with IPP off, as IPP computes them differently. imgproc's `perf_accel.cpp` measures
+them on the first such device, with the host's cost per call (16x16 images) and a pipeline waited for
+once. Both fail when the CPU ran instead of the device.
 
 Run the GPU regressions in both modes on CUDA discrete GPUs, Jetson, and ROCm APUs. In addition to
 normal operation, run missing-compiler fallback in a fresh process (compiler failures are cached):

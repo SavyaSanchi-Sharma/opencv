@@ -129,6 +129,11 @@ public:
     input. @p borderType may carry BORDER_ISOLATED. */
     virtual bool bilateralFilter(const UMat& src, UMat& dst, int d, double sigmaColor, double sigmaSpace,
                                  int borderType, Stream& stream);
+    /** @brief cv::resize with the classic parameters to the size of @p dst, with the scales and interpolation
+    cv::resize resolved from its own: @p inv_scale_x is dst/src along x, INTER_LINEAR_EXACT stays only for
+    integer depths. */
+    virtual bool resize(const UMat& src, UMat& dst, double inv_scale_x, double inv_scale_y, int interpolation,
+                        Stream& stream);
 };
 
 /** @brief For the hooks of cv:: functions: whether the output @p dst of size @p size and type
