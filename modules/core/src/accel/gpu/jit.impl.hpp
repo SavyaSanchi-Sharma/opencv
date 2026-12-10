@@ -239,8 +239,7 @@ struct JitCache
         JitProgram program(api);
         if (api.CreateProgram(&program.program, source.c_str(), accel_jit_families[family][0], 0, 0, 0) != CV_RTC_SUCCESS)
             return false;
-        // The instances of the group in one compilation: each compilation costs a fixed ~180 ms with hiprtc,
-        // while an instance adds ~4 ms for flip or transpose, and 40-120 ms for GaussianBlur and warpAffine.
+        // Compile the instances selected by the kernel family together.
         const std::vector<std::string>& names = entry.names;
         for (size_t i = 0; i < names.size(); ++i)
             if (api.AddNameExpression(program.program, names[i].c_str()) != CV_RTC_SUCCESS) return false;
