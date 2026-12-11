@@ -14,8 +14,8 @@
 
 UMat data is placed on an accelerator explicitly, with UMat::createOn(), Mat::upload() or
 UMat::upload(). A cv:: function with an accelerator hook (cv::flip and cv::transpose in this version,
-and cv::GaussianBlur, cv::warpAffine, cv::boxFilter and cv::bilateralFilter on HIP devices) runs on the device of its
-input UMat when the device's backend
+and cv::GaussianBlur, cv::warpAffine, cv::boxFilter, cv::bilateralFilter and cv::resize on HIP devices) runs on the
+device of its input UMat when the device's backend
 implements it, and on the CPU otherwise; either way its output UMat is created on that device. Other functions run on the
 CPU and create regular UMats for their outputs.
 
