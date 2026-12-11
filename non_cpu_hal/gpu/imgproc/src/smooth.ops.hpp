@@ -54,14 +54,6 @@ Mat cpuTaps(const Mat& k, int depth)
     return taps;
 }
 
-//! the shared memory a block may take on @p device
-size_t sharedBytesPerBlock(int device)
-{
-    int v = 0;
-    check(CV_GPU(DeviceGetAttribute)(&v, CV_GPU_ATTR_MAX_SHARED_PER_BLOCK, device), "DeviceGetAttribute");
-    return (size_t)v;
-}
-
 //! gaussianBlur, one of the ImgprocOps the module mixes together (ops.hpp)
 template<typename Base>
 struct GpuSmoothOps : Base
