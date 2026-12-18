@@ -49,6 +49,8 @@ public:
     USAGE_ALLOCATE_DEVICE_MEMORY in @p usage asks for memory only kernels use (Backend::allocateDeviceOnly()). */
     UMatData* allocate(Device::Impl* dev, int dims, const int* sizes, int type, size_t* step,
                        UMatUsageFlags usage) const;
+    //! a buffer over a dma-buf of @p size bytes imported on @p dev; NULL when the device cannot import it
+    UMatData* importDmaBuf(Device::Impl* dev, int fd, size_t size) const;
 
     //! refuses: device data is created with UMat::createOn(), which names the device
     UMatData* allocate(int dims, const int* sizes, int type, void* data, size_t* step,

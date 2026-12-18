@@ -11,6 +11,10 @@
 #include "../umatrix.hpp"
 #include "accel_impl.hpp"
 
+#ifndef _WIN32
+#include <unistd.h>     // lseek
+#endif
+
 namespace cv { namespace accel { namespace detail {
 
 namespace {
@@ -126,6 +130,28 @@ UMatData* BackendAllocator::allocate(Device::Impl* dev, int dims, const int* siz
     u->data = u->origdata = deviceOnly ? 0 : (uchar*)b.hostAddress(dev->index, handle);
     if (!u->data)
         u->flags |= UMatData::COPY_ON_MAP;  // the host copy is made on the first CPU access
+    return u;
+}
+
+UMatData* BackendAllocator::importDmaBuf(Device::Impl* dev, int fd, size_t size) const
+{
+    bool shared = false;
+    void* handle = dev->backend->importDmaBuf(dev->index, fd, size, shared);
+    if (!handle)
+        return 0;
+
+    UMatData* u = new UMatData(this);
+    u->flags |= UMatData::ACCEL_MEMORY | UMatData::USER_ALLOCATED;    // never released and created again elsewhere
+    u->size = size;
+    u->handle = handle;
+    u->allocatorContext = std::shared_ptr<void>(dev, [](void*) {});
+    u->allocatorFlags_ = 0;     // deallocate() releases the import
+    u->data = u->origdata = shared ? (uchar*)dev->backend->hostAddress(dev->index, handle) : 0;
+    if (!u->data)
+    {
+        u->flags |= UMatData::COPY_ON_MAP;
+        u->markHostCopyObsolete(true);  // the bytes are on the device
+    }
     return u;
 }
 
@@ -292,4 +318,117 @@ void BackendAllocator::copy(UMatData* srcdata, UMatData* dstdata, int dims, cons
     upload(dstdata, tmp.data(), dims, sz, dstofs, dststep, tmpstep);
 }
 
-}}} // namespace cv::accel::detail
+} // namespace detail
+
+namespace {
+
+//! a UMat header of @p size and @p type over all of @p u, rows @p step bytes apart
+class WrapAllocator CV_FINAL : public MatAllocator
+{
+public:
+    WrapAllocator(UMatData* u, size_t step) : u_(u), step_(step) {}
+    UMatData* allocate(int dims, const int*, int type, void*, size_t* step, AccessFlag, UMatUsageFlags) const CV_OVERRIDE
+    {
+        CV_Assert(dims == 2);
+        step[0] = step_;
+        step[1] = CV_ELEM_SIZE(type);
+        return u_;
+    }
+    bool allocate(UMatData*, AccessFlag, UMatUsageFlags) const CV_OVERRIDE { return false; }
+    void deallocate(UMatData*) const CV_OVERRIDE { CV_Error(Error::StsInternal, "accel: unexpected deallocation"); }
+private:
+    UMatData* u_;
+    size_t step_;
+};
+
+} // namespace
+
+UMat wrapDmaBuf(const Device& device, int fd, Size size, int type, size_t step, size_t offset)
+{
+    CV_Assert(!device.empty() && "accel: wrapDmaBuf needs a device");
+    CV_Assert(fd >= 0 && size.width > 0 && size.height > 0);
+    type = CV_MAT_TYPE(type);
+    const size_t row = (size_t)size.width * CV_ELEM_SIZE(type);
+    if (step == Mat::AUTO_STEP)
+        step = row;
+    CV_Assert(step >= row && step % CV_ELEM_SIZE1(type) == 0 && offset % CV_ELEM_SIZE1(type) == 0);
+    // offset + step * (height - 1) + row, refusing a step or offset that would wrap it
+    const size_t rowsBefore = (size_t)(size.height - 1);
+    CV_Assert((rowsBefore == 0 || step <= (SIZE_MAX - row) / rowsBefore) && "accel: the dma-buf step is too large");
+    const size_t span = step * rowsBefore + row;
+    CV_Assert(offset <= SIZE_MAX - span && "accel: the dma-buf offset is too large");
+    const size_t needed = offset + span;
+    size_t bufferSize = 0;
+#ifndef _WIN32
+    const off_t end = ::lseek(fd, 0, SEEK_END);   // the size of a dma-buf
+    if (end > 0)
+        bufferSize = (size_t)end;
+#endif
+    if (bufferSize == 0)
+        CV_Error(Error::StsBadArg, "accel: cannot tell the size of the dma-buf");
+    if (needed > bufferSize)
+        CV_Error_(Error::StsOutOfRange, ("accel: the image needs %llu bytes, the dma-buf has %llu",
+                                         (unsigned long long)needed, (unsigned long long)bufferSize));
+
+    Device::Impl* dev = device.impl();
+    UMatData* u = dev->allocator->importDmaBuf(dev, fd, bufferSize);
+    if (!u)
+        CV_Error_(Error::StsNotImplemented, ("accel: %s cannot import dma-bufs", dev->name.c_str()));
+
+    // a UMat header over the import, then the view the caller asked for
+    UMat m;
+    WrapAllocator wrap(u, step);
+    m.allocator = &wrap;
+    m.create(size, type);
+    m.allocator = 0;
+    if (m.u != u)
+    {
+        // create() fell back to another allocator
+        dev->allocator->deallocate(u);
+        CV_Error(Error::StsInternal, "accel: cannot make a UMat over the dma-buf");
+    }
+    m.offset = offset;
+    return m;
+}
+
+int exportDmaBuf(const UMat& m)
+{
+    const Device device = getDevice(m);
+    if (device.empty())
+        CV_Error(Error::StsBadArg, "accel: exportDmaBuf needs a UMat in device memory");
+    UMatData* u = m.u;
+    if (u->refcount > 0)
+        CV_Error(Error::StsError, "accel: release the Mat views of a UMat before exporting it");
+    if (u->deviceCopyObsolete())
+        u->currAllocator->unmap(u);     // what the CPU wrote goes to the device first
+    UMatDataAutoLock lock(u);
+    Device::Impl* dev = device.impl();
+    Stream& s = detail::threadStream(dev);
+    s.synchronize();
+    s.releaseFinished();
+    void* handle = u->handle;
+    const int fd = dev->backend->exportDmaBuf(dev->index, handle, u->size);
+    if (fd < 0)
+        CV_Error_(Error::StsNotImplemented, ("accel: %s cannot export its memory as a dma-buf", dev->name.c_str()));
+    if (handle != u->handle)
+    {
+        // the backend copied it to memory it can export
+        CV_Assert(!(u->flags & UMatData::USER_ALLOCATED) && "accel: wrapped memory never moves");
+        if (u->allocatorFlags_ & detail::DEVICE_ONLY)
+            dev->backend->deallocateDeviceOnly(dev->index, u->handle);
+        else
+            dev->backend->deallocate(dev->index, u->handle);
+        u->allocatorFlags_ &= ~detail::DEVICE_ONLY;
+        u->handle = handle;
+        if (!u->copyOnMap())
+        {
+            u->data = u->origdata = 0;  // pointed into the old memory; the CPU goes through a host copy now
+            u->flags |= UMatData::COPY_ON_MAP;
+        }
+    }
+    if (u->copyOnMap())
+        u->markHostCopyObsolete(true);  // someone else may write it from now on
+    return fd;
+}
+
+}} // namespace cv::accel
