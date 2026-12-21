@@ -122,6 +122,14 @@ public:
     the resolved interpolation mode. @p M is valid for the duration of the call. */
     virtual bool warpAffine(const UMat& src, UMat& dst, const double M[6], int interpolation,
                             int borderType, const Scalar& borderValue, Stream& stream);
+    /** @brief cv::boxFilter into @p dst of the depth the caller created it with. @p anchor may be (-1, -1);
+    @p borderType may carry BORDER_ISOLATED. */
+    virtual bool boxFilter(const UMat& src, UMat& dst, Size ksize, Point anchor, bool normalize, int borderType,
+                           Stream& stream);
+    /** @brief cv::bilateralFilter. The operation declines unless @p sigmaColor and @p sigmaSpace are both above
+    1e-6. The CPU handles the identity copy for small sigmas. @p borderType may carry BORDER_ISOLATED. */
+    virtual bool bilateralFilter(const UMat& src, UMat& dst, int d, double sigmaColor, double sigmaSpace,
+                                 int borderType, Stream& stream);
 };
 
 /** @brief For the hooks of cv:: functions: whether the output @p dst of size @p size and type
