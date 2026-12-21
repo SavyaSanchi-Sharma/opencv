@@ -1503,6 +1503,15 @@ TEST_P(Test_ONNX_layers, Constant)
     testONNXModels("constant");
 }
 
+// Constant value_int and value_ints are int64: values outside the int32 range must be kept as they are
+TEST_P(Test_ONNX_layers, Constant_int64)
+{
+    if (backend == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH)
+        applyTestTag(CV_TEST_TAG_DNN_SKIP_IE_NGRAPH); // OpenVINO uses int32 precision for int64 operations
+    testONNXModels("constant_value_int_large");
+    testONNXModels("constant_value_ints_large");
+}
+
 TEST_P(Test_ONNX_layers, Padding)
 {
 #if defined(INF_ENGINE_RELEASE) && INF_ENGINE_VER_MAJOR_LT(2019010000)
@@ -2726,17 +2735,17 @@ TEST_P(Test_ONNX_layers, LayerNorm_External_Data)
     testONNXModels("layer_norm_external_data", npy);
 }
 
-// ENGINE_ORT registers the file for ONNX Runtime without parsing it, so neither the mapping
-// nor the bounds check below is reached.
-static bool ortEngineForced()
+// ENGINE_ORT and ENGINE_OPENVINO hand the file to their runtime without parsing it, so neither
+// the mapping nor the bounds check below is reached.
+static bool externalEngineForced()
 {
-    return static_cast<cv::dnn::EngineType>(cv::utils::getConfigurationParameterSizeT(
-               "OPENCV_FORCE_DNN_ENGINE", cv::dnn::ENGINE_AUTO)) == cv::dnn::ENGINE_ORT;
+    const int engine = (int)cv::utils::getConfigurationParameterSizeT("OPENCV_FORCE_DNN_ENGINE", cv::dnn::ENGINE_AUTO);
+    return engine == cv::dnn::ENGINE_ORT || engine == cv::dnn::ENGINE_OPENVINO;
 }
 
 TEST_P(Test_ONNX_layers, LayerNorm_External_Data_Unaligned)
 {
-    if (ortEngineForced())
+    if (externalEngineForced())
         applyTestTag(CV_TEST_TAG_DNN_SKIP_PARSER);
 
     const uint64_t views = cv::dnn::mappedViewCount();
@@ -2766,7 +2775,7 @@ TEST_P(Test_ONNX_layers, LayerNorm_External_Data_Unaligned)
 
 TEST_P(Test_ONNX_layers, LayerNorm_External_Data_Truncated)
 {
-    if (ortEngineForced())
+    if (externalEngineForced())
         applyTestTag(CV_TEST_TAG_DNN_SKIP_PARSER);
 
     // A range past the end of the file must be refused here; mapping it faults at inference.
@@ -2776,7 +2785,7 @@ TEST_P(Test_ONNX_layers, LayerNorm_External_Data_Truncated)
 
 TEST_P(Test_ONNX_layers, LayerNorm_External_Data_MappingDisabled)
 {
-    if (ortEngineForced())
+    if (externalEngineForced())
         applyTestTag(CV_TEST_TAG_DNN_SKIP_PARSER);
 
     const uint64_t views = cv::dnn::mappedViewCount();
@@ -4356,7 +4365,7 @@ TEST_P(Test_ONNX_layers, getUnconnectedOutLayers)
 {
     auto engine_forced = static_cast<cv::dnn::EngineType>(
         cv::utils::getConfigurationParameterSizeT("OPENCV_FORCE_DNN_ENGINE", cv::dnn::ENGINE_AUTO));
-    if (engine_forced == cv::dnn::ENGINE_ORT)
+    if (engine_forced == cv::dnn::ENGINE_ORT || engine_forced == cv::dnn::ENGINE_OPENVINO)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_PARSER);
 
     Net net = readNetFromONNX(_tf("models/yolov8n.onnx", false));
