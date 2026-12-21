@@ -196,12 +196,26 @@ public:
 
     //! the operations of @p module ("core", ...), or NULL (the default) when the backend has none
     virtual Ops* ops(const char* module);
+
+    /** @brief Tunes how the operations run with @p spec, in a syntax of the backend's, or goes back to the
+    backend's own settings when @p spec is empty. The default has nothing to tune and refuses other specs. */
+    virtual void setTuning(const String& spec);
+
+    /** @brief Chooses the launches of the operations where no tuning applies with the selection policy @p name, made
+    from @p config, or goes back to the backend's own choices for "default". The default knows no other policy. */
+    virtual void setSelectionPolicy(const String& name, const String& config);
 };
 
 /** @brief Adds a backend: its devices appear in Device::enumerate().
 The built-in CUDA and HIP backends register themselves. Backends stay registered for the life of the process. */
 CV_EXPORTS void registerBackend(const Ptr<Backend>& backend);
 
+/** @brief Backend::setTuning() of the backend named @p backend ("hip"), for tests and tuning runs.
+Work already queued keeps the launches it had. */
+CV_EXPORTS void setTuning(const String& backend, const String& spec);
+
+/** @brief Backend::setSelectionPolicy() of the backend named @p backend, for tests and deployments. */
+CV_EXPORTS void setSelectionPolicy(const String& backend, const String& name, const String& config = String());
 namespace detail {
 template<typename F> struct OpsOf;
 template<typename O, typename... A> struct OpsOf<bool (O::*)(A...)> { typedef O type; };
@@ -239,7 +253,6 @@ bool run(F op, const char* module, InputArray src, OutputArray dst, Size size, i
     udst.createOn(device, size, type);
     return ops && (ops->*op)(usrc, udst, std::forward<Args>(args)..., device.threadStream());
 }
-
 }} // namespace cv::accel
 
 /** @brief The hook of a cv:: function, as CV_OCL_RUN: returns from the function when @p condition

@@ -30,6 +30,10 @@ namespace cv { namespace accel { namespace CV_GPU_NS {
 
 namespace {
 
+#ifdef CV_ACCEL_GPU_HIP
+class KernelTuning;
+#endif
+
 void check(CV_GPU(Error_t) e, const char* what)
 {
     if (e == CV_GPU(Success))
@@ -163,6 +167,9 @@ public:
     const unsigned int eventFlags_;
     const size_t sharedMemPerBlock_;
     const std::shared_ptr<kernels::JitCache> jit_;
+#ifdef CV_ACCEL_GPU_HIP
+    std::shared_ptr<KernelTuning> tuning_;
+#endif
 };
 
 //! the launch failed because the build has no code for this GPU; ROCm reports that in several ways
