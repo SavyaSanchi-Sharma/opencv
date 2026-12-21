@@ -4,7 +4,7 @@
 // Copyright (C) 2026, BigVision LLC, all rights reserved.
 // Third party copyrights are property of their respective owners.
 
-// Non-CPU HAL: the warpAffine kernels of the HIP backend.
+// Non-CPU HAL: the warpAffine and warpPerspective kernels of the HIP backend.
 #define CV_ACCEL_GPU_HIP
 #include "../accel/gpu/runtime.hpp"
 #include "gpu/kernels.hpp"   // non_cpu_hal/

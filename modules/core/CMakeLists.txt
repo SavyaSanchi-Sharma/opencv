@@ -256,7 +256,7 @@ if(HAVE_ACCEL_CUDA_JIT OR (HAVE_HIP AND HAVE_ACCEL_HIP_JIT))
   # lookup table and the includes of the families' launchers and instance lists.
   set(_accel_families core/flip core/transpose)
   # families with HIP kernels only, after the others: their generated entries are behind CV_ACCEL_GPU_HIP
-  set(_accel_hip_families "")
+  set(_accel_hip_families core/normalize)
   if(HAVE_opencv_imgproc)
     list(APPEND _accel_hip_families imgproc/smooth imgproc/warp imgproc/box imgproc/bilateral imgproc/resize)
   endif()

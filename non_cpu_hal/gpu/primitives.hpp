@@ -66,11 +66,14 @@ inline bool aligned(const void* src, size_t sstep, const void* dst, size_t dstep
 
 #endif
 
-// the helpers of the imgproc kernels, which only the HIP backend has
+// the helpers of the kernels only the HIP backend has (imgproc, core's normalize)
 #if !defined(CV_ACCEL_GPU_JIT_HOST) && defined(CV_ACCEL_GPU_HIP)
 
 // cv::BorderTypes; the kernels do not include core's C++ headers
 enum { BORDER_CONSTANT = 0, BORDER_REPLICATE = 1, BORDER_REFLECT = 2, BORDER_WRAP = 3, BORDER_REFLECT_101 = 4 };
+
+//! INT_MIN, what x86 converts NaN and floats beyond int to
+const int INT_INDEFINITE = (int)0x80000000;
 
 //! @p p mod @p m in [0, m), @p m positive and below 2^31; in 64 bits, as 32-bit remainders made the gfx1151 kernels
 //! 2-18% slower
@@ -101,15 +104,23 @@ __device__ inline int borderIndex(int p, int len, int border)
     return -1;
 }
 
-//! saturate_cast<T>(v): rounded half to even as cvRound, clamped to the range of T
+//! saturate_cast<T>(v): rounded half to even as cvRound, clamped to the range of T; int takes INT_INDEFINITE out of
+//! its range, as x86's conversion does
 template<typename T> __device__ inline T saturate(float v);
 template<> __device__ inline float saturate<float>(float v) { return v; }
 template<> __device__ inline unsigned char saturate<unsigned char>(float v)
 { return (unsigned char)fminf(fmaxf(rintf(v), 0.f), 255.f); }
+template<> __device__ inline signed char saturate<signed char>(float v)
+{ return (signed char)fminf(fmaxf(rintf(v), -128.f), 127.f); }
 template<> __device__ inline unsigned short saturate<unsigned short>(float v)
 { return (unsigned short)fminf(fmaxf(rintf(v), 0.f), 65535.f); }
 template<> __device__ inline short saturate<short>(float v)
 { return (short)fminf(fmaxf(rintf(v), -32768.f), 32767.f); }
+template<> __device__ inline int saturate<int>(float v)
+{
+    const float r = rintf(v);
+    return r >= -2147483648.f && r < 2147483648.f ? (int)r : INT_INDEFINITE;
+}
 
 //! @p c plus the products of the four bytes of @p a with those of @p b: v_dot4_u32_u8 through the device library where
 //! the GPU has it (the plain expression lost it once zero bytes of @p b simplified it)

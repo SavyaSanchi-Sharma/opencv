@@ -107,6 +107,11 @@ public:
     virtual bool flip(const UMat& src, UMat& dst, int flipCode, Stream& stream);
     //! cv::transpose of a 2-D UMat
     virtual bool transpose(const UMat& src, UMat& dst, Stream& stream);
+    /** @brief cv::normalize of a 2-D UMat into @p dst of the depth it asks for. Where the non-empty @p mask
+    is 0, @p dst keeps its values, or gets zeros when @p clearUnmasked, as an output the call allocates
+    does on the CPU. */
+    virtual bool normalize(const UMat& src, UMat& dst, double a, double b, int normType, const UMat& mask,
+                           bool clearUnmasked, Stream& stream);
 };
 
 /** @brief Operations of the imgproc module, under the rules of CoreOps. */
@@ -135,6 +140,9 @@ public:
     integer depths. */
     virtual bool resize(const UMat& src, UMat& dst, double inv_scale_x, double inv_scale_y, int interpolation,
                         Stream& stream);
+    //! cv::warpPerspective to the size of @p dst, with cv::warpPerspective's own arguments otherwise
+    virtual bool warpPerspective(const UMat& src, UMat& dst, InputArray M, int flags, int borderType,
+                                 const Scalar& borderValue, Stream& stream);
 };
 
 /** @brief For the hooks of cv:: functions: whether the output @p dst of size @p size and type
