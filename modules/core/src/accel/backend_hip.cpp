@@ -37,7 +37,8 @@ public:
 
     Ptr<Stream> createStream(int device) CV_OVERRIDE
     {
-        Ptr<GpuStream> stream = makePtr<GpuStream>(device, eventFlags(device), devs_[device]->jit);
+        Ptr<GpuStream> stream = makePtr<GpuStream>(device, eventFlags(device), devs_[device]->prop.sharedMemPerBlock,
+                                                   devs_[device]->jit);
         stream->tuning_ = tuning_;
         return stream;
     }

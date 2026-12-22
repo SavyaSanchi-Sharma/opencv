@@ -68,7 +68,9 @@ void expectBlurMatchesCpu(const accel::Device& d, const Mat& src, Size ksize, do
     EXPECT_LE(cvtest::norm(expected, toHost(dst), NORM_INF), tolerance)
         << d.name() << " " << typeToString(src.type()) << " " << src.size() << " ksize " << ksize << " border " << border;
     cv::GaussianBlur(u, u, ksize, sigmaX, sigmaY, border);
-    EXPECT_TRUE(writtenByDevice(u));
+    // a 1x1 image with a border other than BORDER_CONSTANT is copied, which in place writes nothing
+    if (src.total() > 1 || (border & ~BORDER_ISOLATED) == BORDER_CONSTANT)
+        EXPECT_TRUE(writtenByDevice(u));
     EXPECT_LE(cvtest::norm(expected, toHost(u), NORM_INF), tolerance)
         << d.name() << " " << typeToString(src.type()) << " " << src.size() << " ksize " << ksize << " border " << border
         << " in place";
