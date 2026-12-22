@@ -32,6 +32,8 @@ bool ImgprocOps::warpPerspective(const UMat&, UMat&, InputArray, int, int, const
 void* Backend::hostAddress(int, void*) { return 0; }
 void* Backend::allocateDeviceOnly(int device, size_t size) { return allocate(device, size); }
 void Backend::deallocateDeviceOnly(int device, void* handle) { deallocate(device, handle); }
+void* Backend::importDmaBuf(int, int, size_t, bool&) { return 0; }
+int Backend::exportDmaBuf(int, void*&, size_t) { return -1; }
 Ops* Backend::ops(const char*) { return 0; }
 
 void Backend::setTuning(const String& spec)

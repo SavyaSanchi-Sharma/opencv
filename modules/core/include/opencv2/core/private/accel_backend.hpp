@@ -184,6 +184,14 @@ public:
     virtual void* allocateDeviceOnly(int device, size_t size);
     //! frees memory from allocateDeviceOnly(), as deallocate() does; the default is deallocate()
     virtual void deallocateDeviceOnly(int device, void* handle);
+    /** @brief Imports a Linux dma-buf of @p size bytes, without copying. @p fd stays the caller's,
+    who may close it once this returns. Sets @p shared when the CPU addresses the memory coherently,
+    through hostAddress(). deallocate() releases the import. NULL (the default) when it cannot. */
+    virtual void* importDmaBuf(int device, int fd, size_t size, bool& shared);
+    /** @brief A new dma-buf fd of the memory, which the caller closes; -1 (the default) when it cannot.
+    Memory it cannot export may be copied to new memory, set in @p handle: OpenCV frees the old memory
+    and later frees the new one with deallocate(). */
+    virtual int exportDmaBuf(int device, void*& handle, size_t size);
 
     /** @brief Queues the copy of @p rows rows of @p widthBytes bytes on @p stream, after the
     work queued there before. A copy between host and device memory has finished when this
