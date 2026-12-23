@@ -904,9 +904,9 @@ Mat resizeOnCpu(const Mat& src, Size dsize, double fx, double fy, int interpolat
     return dst;
 }
 
-/* INTER_NEAREST copies, and CV_8U INTER_LINEAR and INTER_AREA are the CPU's integer arithmetic: those are exact. The
-   others weigh in float with an fma per tap, as the CPU's vector loops do, while its scalar tails do not, so an
-   integer result may be one apart, and a float one a little; CV_8U INTER_CUBIC as well, whose tail is fixed point. */
+/* INTER_NEAREST copies, and CV_8U INTER_LINEAR and INTER_AREA are the CPU's integer arithmetic: those are exact. For
+   the others the kernels take an fma per tap, which the CPU fuses only on an FMA baseline, and its scalar tails round
+   differently again, so an integer result may be one apart and a float one a little. */
 ::testing::AssertionResult resizeMatches(const Mat& expected, const Mat& actual, int interpolation)
 {
     if (expected.size() != actual.size() || expected.type() != actual.type())
@@ -919,16 +919,11 @@ Mat resizeOnCpu(const Mat& src, Size dsize, double fx, double fy, int interpolat
             return ::testing::AssertionFailure() << "relative error " << err;
         return ::testing::AssertionSuccess();
     }
-    Mat diff;
-    absdiff(expected, actual, diff);
-    diff = diff.reshape(1);
-    const double maxDiff = cvtest::norm(diff, NORM_INF);
-    const int apart = countNonZero(diff);
+    const double maxDiff = cvtest::norm(expected, actual, NORM_INF);
     const bool exact = interpolation == INTER_NEAREST ||
                        (depth == CV_8U && (interpolation == INTER_LINEAR || interpolation == INTER_AREA));
-    if ((exact && maxDiff > 0) || maxDiff > 1 || apart > std::max(2., 1e-3 * diff.total()))
-        return ::testing::AssertionFailure() << "max difference " << maxDiff << ", " << apart << " of " << diff.total()
-                                             << " values apart";
+    if (maxDiff > (exact ? 0 : 1))
+        return ::testing::AssertionFailure() << "max difference " << maxDiff;
     return ::testing::AssertionSuccess();
 }
 

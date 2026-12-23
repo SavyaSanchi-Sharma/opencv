@@ -55,8 +55,6 @@ public:
         tuning_->setPolicy(name, config);
     }
 
-private:
-    const std::shared_ptr<KernelTuning> tuning_;
     void* importDmaBuf(int device, int fd, size_t size, bool& shared) CV_OVERRIDE
     {
         DeviceGuard g(device);
@@ -174,6 +172,7 @@ private:
         return fd;
     }
 
+    const std::shared_ptr<KernelTuning> tuning_;
     std::mutex importsMutex_;
     std::map<void*, hipExternalMemory_t> imports_;     // device pointers of dma-buf imports
     std::set<void*> moved_;                             // blocks of their own that exportDmaBuf() copied memory to
