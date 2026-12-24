@@ -21,10 +21,17 @@ Backend::~Backend() {}
 
 bool CoreOps::flip(const UMat&, UMat&, int, Stream&) { return false; }
 bool CoreOps::transpose(const UMat&, UMat&, Stream&) { return false; }
+bool ImgprocOps::gaussianBlur(const UMat&, UMat&, const Mat&, const Mat&, int, Stream&) { return false; }
+bool ImgprocOps::warpAffine(const UMat&, UMat&, const double[6], int, int, const Scalar&, Stream&) { return false; }
+bool ImgprocOps::boxFilter(const UMat&, UMat&, Size, Point, bool, int, Stream&) { return false; }
+bool ImgprocOps::bilateralFilter(const UMat&, UMat&, int, double, double, int, Stream&) { return false; }
+bool ImgprocOps::resize(const UMat&, UMat&, double, double, int, Stream&) { return false; }
 
 void* Backend::hostAddress(int, void*) { return 0; }
 void* Backend::allocateDeviceOnly(int device, size_t size) { return allocate(device, size); }
 void Backend::deallocateDeviceOnly(int device, void* handle) { deallocate(device, handle); }
+void* Backend::importDmaBuf(int, int, size_t, size_t, size_t, bool&) { return 0; }
+int Backend::exportDmaBuf(int, void*&, size_t) { return -1; }
 Ops* Backend::ops(const char*) { return 0; }
 
 struct Stream::Impl
